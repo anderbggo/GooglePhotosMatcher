@@ -62,10 +62,10 @@ def parse_filename_timestamp(filename):
                     continue
 
     epoch_patterns = [
-        # Snapchat / Facebook / Instant Messenger: Snapchat-1482486059.mp4, 1482486059123.jpg
-        r"(?:Snapchat|Facebook|FB_IMG)[_-]([1-2]\d{9})(?!\d)",
-        r"(?<!\d)([1-2]\d{9})(?!\d)",
-        r"(?<!\d)([1-2]\d{12})(?!\d)",
+        # Snapchat / Facebook / Messenger: Snapchat-1482486059.mp4, FB_IMG_1482486059123.jpg
+        r"(?:Snapchat|Facebook|FB_IMG|received)[_-]([1-2]\d{9}|[1-2]\d{12})(?!\d)",
+        # A bare epoch only when it is the whole name: 1482486059123.jpg (not any 10-digit number)
+        r"^([1-2]\d{9}|[1-2]\d{12})(?:\(\d+\))?(?:\.[A-Za-z0-9]+)*$",
     ]
     for pattern in epoch_patterns:
         match = re.search(pattern, filename, re.IGNORECASE)

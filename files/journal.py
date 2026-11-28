@@ -4,55 +4,70 @@ import csv
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from matching import MEDIA_EXTENSIONS, normalized_name, sidecar_media_name
 
 
 class CrashProofReportJournal:
-    """Thread-safe, crash-resilient CSV report writer with immediate fsync.
+    """Thread-safe CSV journal written while files are processed.
 
-    Writes rows in real time as files are processed. If the application is abruptly
-    closed, force killed, or encounters a power loss, previously processed rows
-    remain completely intact without corruption or data truncation.
+    Every row is flushed immediately, so it survives an app crash or forced close.
+    Rows are also synced to disk at most every ``sync_interval`` seconds (and on close)
+    to survive power loss without paying an fsync per file on large libraries.
     """
 
-    def __init__(self, csv_path: Path):
+    HEADER = ["json", "media", "status", "rule", "details"]
+
+    def __init__(self, csv_path: Path, sync_interval: float = 2.0):
         self.path = Path(csv_path)
         self.lock = threading.Lock()
+        self.sync_interval = sync_interval
         self._record_count = 0
-        self._init_header()
+        self._last_sync = time.monotonic()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        new_file = not self.path.exists() or self.path.stat().st_size == 0
+        self._stream = self.path.open("a", encoding="utf-8-sig" if new_file else "utf-8", newline="")
+        self._writer = csv.writer(self._stream)
+        if new_file:
+            self._writer.writerow(self.HEADER)
+            self._sync()
 
-    def _init_header(self):
-        with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            if not self.path.exists() or self.path.stat().st_size == 0:
-                with self.path.open("w", encoding="utf-8-sig", newline="") as stream:
-                    writer = csv.writer(stream)
-                    writer.writerow(["json", "media", "status", "rule", "details"])
-                    stream.flush()
-                    try:
-                        os.fsync(stream.fileno())
-                    except OSError:
-                        pass
+    def _sync(self):
+        self._stream.flush()
+        try:
+            os.fsync(self._stream.fileno())
+        except OSError:
+            pass
+        self._last_sync = time.monotonic()
 
     def record(self, json_rel: str, media_rel: str, status: str, rule: str, details: str):
-        """Append a single processed item immediately to disk with fsync."""
+        """Append one processed item; it is flushed at once and synced periodically."""
         with self.lock:
-            with self.path.open("a", encoding="utf-8-sig", newline="") as stream:
-                writer = csv.writer(stream)
-                writer.writerow([json_rel, media_rel, status, rule, details])
-                stream.flush()
-                try:
-                    os.fsync(stream.fileno())
-                except OSError:
-                    pass
+            if self._stream.closed:
+                raise ValueError("Journal is closed")
+            self._writer.writerow([json_rel, media_rel, status, rule, details])
+            self._stream.flush()
+            if time.monotonic() - self._last_sync >= self.sync_interval:
+                self._sync()
             self._record_count += 1
+
+    def close(self):
+        with self.lock:
+            if not self._stream.closed:
+                self._sync()
+                self._stream.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     @property
     def record_count(self) -> int:
         return self._record_count
-
 
 def detect_prior_progress(root_folder: Path) -> dict[str, Any]:
     """Scan root_folder to detect previous progress, semi-matched sidecars, and standalone media.

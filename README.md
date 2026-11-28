@@ -1,16 +1,16 @@
-# Google Photos Matcher (v3.2)
+# Google Photos Matcher (v3.1)
 
-**[Download for Windows (v3.2)](https://anderbggo.github.io/gpmatcher/)** | [Release notes](https://github.com/anderbggo/GooglePhotosMatcher/releases/tag/v3.2)
+**[Download for Windows (v3.1)](https://anderbggo.github.io/gpmatcher/)** | [Release notes](https://github.com/anderbggo/GooglePhotosMatcher/releases/tag/v3.1)
 
 Windows 64-bit. Portable: no installation, Python, or separate ExifTool setup required.
 
 > Simple tool to restore metadata (date, GPS coordinates, etc.) from Google Photos JSON files back into your original images and videos — just like [MetadataFixer](https://metadatafixer.com/pricing), but **free and open source**!
 >
-> <img width="900" height="680" alt="Google Photos Matcher v3.2 light interface" src="assets/interface-v3.png?v=3.2" />
+> <img width="900" height="680" alt="Google Photos Matcher v3.1 light interface" src="assets/interface-v3.png?v=3.1" />
 
 <details>
 <summary>Dark mode and Spanish interface</summary>
-<img width="900" height="680" alt="Google Photos Matcher v3.2 dark interface in Spanish" src="assets/interface-v3-dark.png?v=3.2" />
+<img width="900" height="680" alt="Google Photos Matcher v3.1 dark interface in Spanish" src="assets/interface-v3-dark.png?v=3.1" />
 </details>
 
 
@@ -22,16 +22,16 @@ When you download media from Google Photos via Takeout, the files lose important
 
 **GPMatcher** reads those JSONs and writes metadata directly into the original photos and videos. By default, successfully restored media are moved into a single flat `MatchedMedia` folder, while original versions of edited photos go into `EditedRaw`. Alternatively, enabling **in-place mode** preserves your entire folder structure: media files remain in their original year and album folders, metadata is merged directly into them, and no output folders are created. If two files share a name, the later one gets a number (`photo(1).jpg`). JSON sidecars are deleted after a successful restoration; failed or unmatched media and their JSON remain in their original folders.
 
-**Self-healing metadata** automatically repairs corrupted or incomplete sidecars:
-- **Corrupted EXIF repair:** Automatically rebuilds damaged EXIF blocks using ExifTool cleanup pipelines without requiring manual Force match.
-- **Filename timestamp synthesis:** If Google Takeout loses or corrupts the timestamp inside the JSON sidecar, the capture date is extracted directly from camera and smartphone filename patterns (`IMG_YYYYMMDD_HHMMSS`, `PXL_...`, `VID_...`, etc.).
-- **GPS sanitization:** Discards out-of-range or malformed coordinates while preserving valid capture dates and descriptions.
-- **Apple Live Photo pairing:** Generates or synchronizes Apple Content Identifiers between photos and companion videos when missing.
+**Advanced options** (collapsed under the folder field; the defaults are the recommended setup, and the link shows how many options are on):
+- **Keep files in original folders (in-place):** described above; remembered between sessions.
+- **Merge Takeout parts into one folder** (never remembered): when the selected folder contains several Takeout parts (`Takeout`, `Takeout 2`, `takeout-...-001`, or folders containing `Google Photos`), enabling it asks for confirmation and a folder name; on Match, the parts' files are moved into that combined folder before restoring so split years and albums are joined. Only useful together with in-place mode, since files split between parts are matched anyway. Nothing is overwritten: different files with the same name get a number and keep their JSON; identical duplicates stay in their original part. Preview never moves files.
+- **Parallel processing** (off by default): processes a few files at once, each worker with its own persistent ExifTool. The gain depends on the disk and antivirus.
 
-**Multi-part Takeout & Cross-folder Matching:**
-When large Takeout archives are split into multiple parts (e.g., `Part 01`, `Part 02`), media files in one folder can be matched with JSON sidecars split into sibling folders. Album and year folder partitions are also resolved seamlessly. Dynamic truncation handling accurately matches long titles truncated across character boundaries.
+Media and JSON split into same-named folders of different Takeout parts (e.g. `Takeout/…/Photos from 2020` and `Takeout 2/…/Photos from 2020`) are matched automatically, and the activity log mentions when several parts are found. Guessing across unrelated folders only happens during Force match.
 
-**Make a backup before using Match or Force match.** There is no automatic copy or undo: if writing fails partway through, some metadata may already have changed. Force match may remove existing camera or lens metadata as a last resort. The app displays a confirmation before every Match or Force match run; Preview does not modify or move media.
+During Match, a `matching-journal.csv` in the output folder records every processed file as it happens, so progress is not lost if the app is closed unexpectedly.
+
+**Make a backup before using Match or Force match.** There is no automatic copy or undo: if writing fails partway through, some metadata may already have changed. Force match may remove existing camera or lens metadata as a last resort. The app displays a confirmation before every Match or Force match run; Preview does not modify, move, or create anything in the selected folder (its report is saved in the system's temporary folder).
 
 Matching uses both the JSON filename and its `title`, including numbered duplicates, supplemental metadata suffixes, case differences, Unicode normalization, edited versions, and recognizable Takeout truncation patterns. Ambiguous matches are reported instead of guessed.
 
@@ -41,7 +41,7 @@ Matching uses both the JSON filename and its `title`, including numbered duplica
 
 1. Download your _Google Photos_ media from [Google Takeout](https://takeout.google.com/) and extract the downloaded ZIP archives first. GPMatcher processes folders, not ZIP files.
 
-2. [Download GPMatcher for Windows from Release v3.2](https://github.com/anderbggo/GooglePhotosMatcher/releases/download/v3.2/GPMatcher.exe) and double-click it to open. Everything needed is included; no configuration or compilation is required.
+2. [Download GPMatcher for Windows from Release v3.1](https://github.com/anderbggo/GooglePhotosMatcher/releases/download/v3.1/GPMatcher.exe) and double-click it to open. Everything needed is included; no configuration or compilation is required.
 
 3. Select the folder containing your images/videos and their JSONs (e.g. `Photos from 2022` or the root `Takeout` folder)
 
@@ -63,10 +63,13 @@ The **Force match** button only appears after a normal Match run that ended with
 
 - **Wrong extension:** files whose content belongs to another format (for example, a PNG saved as `.jpg`) are renamed to their real extension.
 - **Missing media:** if exactly one unclaimed file has the JSON's name with a different extension (for example, the JSON says `.HEIC` but the file is `.jpg`), that file is used.
+- **Missing media in another folder:** if exactly one unclaimed file anywhere in the selected folder has the JSON's name, that file is used.
 - **Invalid JSON values:** invalid GPS coordinates or descriptions are discarded; the date is still restored.
+- **Missing or damaged date:** when the JSON has no valid date, or is empty or damaged, the capture date is taken from the file name (`IMG_YYYYMMDD_HHMMSS`, `PXL_...`, WhatsApp, Signal, Telegram, Snapchat...) or from the file itself. A damaged JSON that is not empty is kept, since it may still contain GPS or a description.
+- **Live Photos:** when only one half has a pairing identifier, it is copied to the other half. Identifiers are never invented.
 - **Damaged metadata:** ExifTool retries while ignoring minor errors, then rebuilds the file's metadata from what can still be read, and as a last resort removes the metadata already embedded in the file (camera, lens, etc.) before writing the Google Photos data. These steps run on a temporary copy; the original is replaced only if a step succeeds. Live Photos only get the first, non-destructive retry so their pairing identifier is kept.
 
-Forced results are saved in `MatchedMedia/ForcedMatches` (and `EditedRaw/ForcedMatches` for originals of edited photos) so you can review them separately. Files that still fail stay in their original folder with their JSON, are counted as unmatched, and appear in the CSV report with a `Force match failed:` reason. MKV files, JSONs without a date, and ambiguous matches cannot be forced.
+Forced results are saved in `MatchedMedia/ForcedMatches` (and `EditedRaw/ForcedMatches` for originals of edited photos) so you can review them separately. Files that still fail stay in their original folder with their JSON, are counted as unmatched, and appear in the CSV report with a `Force match failed:` reason. MKV files, files without any usable date, and ambiguous matches cannot be forced.
 
 ### Theme and language
 
@@ -183,7 +186,10 @@ python -m unittest discover -s tests -v
 | `files/main.py` | Processing run: scanning, planning, restoring, Force match, CSV report |
 | `files/matching.py` | Pairing JSON sidecars with media files, real file type detection |
 | `files/metadata.py` | Writing dates, GPS and descriptions (piexif/ExifTool), Live Photo identifiers |
-| `files/exiftool_runner.py` | Locating ExifTool and running it through a persistent process |
+| `files/exiftool_runner.py` | Locating ExifTool and running it through a persistent process (one per worker in parallel mode) |
+| `files/consolidator.py` | Detecting and merging multi-part Takeout folders |
+| `files/journal.py` | Live processing journal and detection of previous runs |
+| `files/governor.py` | Hardware summary, rough time estimate, and CPU-aware pacing of parallel runs |
 | `files/preferences.py` | Theme palettes, system theme/language detection, saved preferences |
 | `files/translations.py` | Interface texts and Spanish log translations |
 | `files/build.py` | Standalone Windows build with bundled ExifTool |

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 
@@ -48,8 +49,6 @@ def get_exiftool_path(exiftool_path=None) -> str | None:
 
 
 _exiftool_state = threading.local()
-_shared_session = None
-_shared_lock = threading.RLock()
 
 
 class ExifToolSession:
@@ -60,6 +59,7 @@ class ExifToolSession:
         self.output = None
         self.readers = []
         self.command_id = 0
+        # One command at a time per process, even if a session ends up shared between threads.
         self._lock = threading.RLock()
 
     def _start(self, executable):
@@ -176,19 +176,24 @@ def exiftool_batch():
 
 
 @contextmanager
-def shared_exiftool_batch():
-    global _shared_session
-    with _shared_lock:
-        if _shared_session is None:
-            _shared_session = ExifToolSession()
-        session = _shared_session
+def exiftool_thread_pool(max_workers):
+    """Thread pool whose workers each keep one persistent ExifTool process for the whole run."""
+    sessions = []
+    sessions_lock = threading.Lock()
+
+    def start_worker():
+        session = ExifToolSession()
+        _exiftool_state.session = session
+        with sessions_lock:
+            sessions.append(session)
+
+    executor = ThreadPoolExecutor(max_workers=max_workers, initializer=start_worker)
     try:
-        yield session
+        yield executor
     finally:
-        with _shared_lock:
-            if _shared_session is session:
-                session.close()
-                _shared_session = None
+        executor.shutdown(wait=True, cancel_futures=True)
+        for session in sessions:
+            session.close()
 
 
 def run_exiftool(filepath, options, exiftool_path=None):
@@ -197,7 +202,7 @@ def run_exiftool(filepath, options, exiftool_path=None):
         raise FileNotFoundError("ExifTool is required for this file. Use the standalone build, or install ExifTool on PATH when running the Python source.")
     args = [executable, "-config", "", "-charset", "filename=UTF8", *options, "--", os.path.abspath(filepath)]
     try:
-        session = _shared_session if _shared_session is not None else getattr(_exiftool_state, "session", None)
+        session = getattr(_exiftool_state, "session", None)
         if session is not None and not any(character in argument for argument in [*options, os.path.abspath(filepath)] for character in "\r\n\0"):
             result = session.execute(executable, filepath, options)
         else:

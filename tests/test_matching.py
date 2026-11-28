@@ -496,6 +496,52 @@ class AutomaticExifToolUITests(unittest.TestCase):
                     self.assertNotIn("-BROWSE_EXIFTOOL-", accessed)
                     worker.return_value.start.assert_called_once()
 
+    def test_extra_recoveries_run_only_in_force_match(self):
+        import window as ui
+
+        with tempfile.TemporaryDirectory() as folder:
+            instance = MagicMock()
+            widgets = defaultdict(MagicMock)
+            instance.__getitem__.side_effect = widgets.__getitem__
+            instance.read.side_effect = [("Match", {"-IN2-": folder}), ("-UPDATE_SUMMARY-", {"-UPDATE_SUMMARY-": {"error": 1}}), ("-UPDATE_DONE-", {"-UPDATE_DONE-": (0, 1)}), ("Force", {"-IN2-": folder}), (ui.sg.WIN_CLOSED, {})]
+            with patch("window.build_window", return_value=instance), patch("window._confirm_backup", return_value=True), patch("window.threading.Thread") as worker:
+                worker.return_value.is_alive.return_value = False
+                ui.run_app()
+            match_options, force_options = (arguments.kwargs["kwargs"] for arguments in worker.call_args_list)
+            self.assertFalse(match_options["self_heal"])
+            self.assertNotIn("force", match_options)
+            self.assertIsNone(match_options["concurrency"])
+            self.assertTrue(force_options["self_heal"])
+            self.assertTrue(force_options["force"])
+
+    def test_merge_option_needs_takeout_parts_and_a_confirmed_dialog(self):
+        import window as ui
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for case, parts, dialog, expected in (("no parts", (), None, False), ("cancelled", ("Takeout", "Takeout 2"), (False, ""), False), ("confirmed", ("Takeout", "Takeout 2"), (True, "Merged"), None)):
+                with self.subTest(case=case):
+                    for part in parts:
+                        (root / part / "Google Photos").mkdir(parents=True, exist_ok=True)
+                    instance = MagicMock()
+                    widgets = defaultdict(MagicMock)
+                    instance.__getitem__.side_effect = widgets.__getitem__
+                    instance.read.side_effect = [("-MERGE_TAKEOUTS-", {"-MERGE_TAKEOUTS-": True, "-IN2-": folder}), (ui.sg.WIN_CLOSED, {})]
+                    with patch("window.build_window", return_value=instance), patch("window._prompt_multipart_dialog", return_value=dialog) as prompt, patch("window._append_log"):
+                        ui.run_app()
+                    self.assertEqual(prompt.called, dialog is not None)
+                    if expected is False:
+                        widgets["-MERGE_TAKEOUTS-"].update.assert_called_with(False)
+                    else:
+                        widgets["-MERGE_TAKEOUTS-"].update.assert_not_called()
+                        widgets["-IN2-"].update.assert_called_with(str(root.resolve()))
+                        self.assertEqual(instance.gpm_custom_consolidated_name, "Merged")
+
+    def test_advanced_options_label_counts_active_settings(self):
+        from window import _advanced_label
+        self.assertEqual(_advanced_label("en", 0, False), "\u25b8 Advanced options")
+        self.assertEqual(_advanced_label("es", 2, True), "\u25be Opciones avanzadas \u00b7 activas: 2")
+
     def test_cancelled_backup_warning_never_starts_processing(self):
         import window as ui
 
@@ -609,6 +655,19 @@ class PersistentExifToolTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ended before"):
                 session.execute("exiftool", "photo.png", ["-j"])
         close.assert_called_once_with(force=True)
+
+    def test_thread_pool_keeps_one_persistent_session_per_worker(self):
+        import exiftool_runner
+
+        with patch("exiftool_runner.ExifToolSession") as session_class:
+            session_class.side_effect = lambda: MagicMock()
+            with exiftool_runner.exiftool_thread_pool(2) as executor:
+                used = list(executor.map(lambda _: exiftool_runner._exiftool_state.session, range(20)))
+        sessions = {id(session) for session in used}
+        self.assertLessEqual(len(sessions), 2)
+        self.assertEqual(session_class.call_count, len(sessions))
+        for session in used:
+            session.close.assert_called_once_with()
 
 
 class MetadataTests(unittest.TestCase):
@@ -780,6 +839,9 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(summary["unmatched"], snapshots[-1]["unmatched"])
         self.assertTrue((self.root / "photo.jpg").is_file())
         self.assertTrue((self.root / "photo.jpg.json").is_file())
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["orphan.jpg", "photo.jpg", "photo.jpg.json"])
+        self.assertFalse(Path(summary["report"]).is_relative_to(self.root))
+        self.assertTrue(Path(summary["report"]).is_file())
 
     def test_live_error_counts_match_final_summary(self):
         self.photo()
@@ -1314,7 +1376,7 @@ class ProcessingTests(unittest.TestCase):
         self.assertTrue(photo.is_file())
         self.assertFalse((folder2 / "vacation.jpg.json").exists())
 
-    def test_cross_folder_album_vs_year_matches_unambiguous_stem(self):
+    def test_cross_folder_stem_guess_requires_force_match(self):
         album = self.root / "Trip to Paris"
         year = self.root / "Photos from 2021"
         album.mkdir(parents=True)
@@ -1323,9 +1385,25 @@ class ProcessingTests(unittest.TestCase):
         Image.new("RGB", (16, 16), "blue").save(photo)
         (album / "eiffel.jpg.json").write_text(json.dumps({"title": "eiffel.jpg", "photoTakenTime": {"timestamp": "1000000000"}}), encoding="utf-8")
         summary = self.run_process(in_place=True)
+        self.assertEqual(summary.get("error"), 1)
+        self.assertTrue((album / "eiffel.jpg.json").is_file())
+        summary = self.run_process(in_place=True, force=True)
         self.assertEqual(summary.get("restored"), 1)
         self.assertTrue(photo.is_file())
         self.assertFalse((album / "eiffel.jpg.json").exists())
+
+    def test_cross_part_match_ignores_media_owned_by_its_own_sidecar(self):
+        folder1 = self.root / "Takeout 1" / "Photos from 2020"
+        folder2 = self.root / "Takeout 2" / "Photos from 2020"
+        folder1.mkdir(parents=True)
+        folder2.mkdir(parents=True)
+        Image.new("RGB", (16, 16), "green").save(folder1 / "beach.jpg")
+        # beach.jpg has its own (broken) sidecar, so a sidecar in another part must not take it.
+        (folder1 / "beach.jpg.json").write_text(json.dumps({"title": "beach.jpg", "photoTakenTime": {}}), encoding="utf-8")
+        (folder2 / "beach.jpg.json").write_text(json.dumps({"title": "beach.jpg", "photoTakenTime": {"timestamp": "1000000000"}}), encoding="utf-8")
+        summary = self.run_process(in_place=True)
+        self.assertNotIn("restored", summary)
+        self.assertTrue((folder2 / "beach.jpg.json").is_file())
 
     def test_self_heal_reconstructs_timestamp_from_filename(self):
         self.photo("IMG_20210815_143000.jpg")
@@ -1347,24 +1425,80 @@ class ProcessingTests(unittest.TestCase):
         summary = self.run_process(self_heal=True)
         self.assertEqual(summary.get("restored"), 1)
 
-    def test_self_heal_generates_live_photo_identifier_for_unpaired_companion(self):
+    def test_self_heal_never_invents_a_live_photo_identifier(self):
         self.photo("IMG_0042.jpg")
         video = self.root / "IMG_0042.mov"
         video.write_bytes(b"video bytes")
         self.sidecar("IMG_0042.jpg.json", title="IMG_0042.jpg")
-        stored_ids = {}
-        def fake_get_id(path, *args):
-            return stored_ids.get(Path(path).name)
-        def fake_set_id(path, ident, *args):
-            stored_ids[Path(path).name] = ident
-        with patch("main.get_content_identifier", side_effect=fake_get_id), \
-             patch("main.set_content_identifier", side_effect=fake_set_id), \
+        with patch("main.get_content_identifier", return_value=None), \
+             patch("main.set_content_identifier") as set_identifier, \
              patch("main.set_image_metadata"), \
              patch("main.set_video_metadata"):
             summary = self.run_process(self_heal=True)
         self.assertEqual(summary.get("restored"), 1)
-        self.assertIn("IMG_0042.mov", stored_ids)
-        self.assertTrue(stored_ids["IMG_0042.mov"])
+        set_identifier.assert_not_called()
+        self.assertTrue(video.is_file())
+        self.assertEqual(summary.get("unmatched"), 1)
+
+    def test_self_heal_copies_existing_live_photo_identifier_to_the_video(self):
+        self.photo("IMG_0042.jpg")
+        video = self.root / "IMG_0042.mov"
+        video.write_bytes(b"video bytes")
+        self.sidecar("IMG_0042.jpg.json", title="IMG_0042.jpg")
+        stored_ids = {"IMG_0042.jpg": "ABC-123"}
+        with patch("main.get_content_identifier", side_effect=lambda path, *args: stored_ids.get(Path(path).name)), \
+             patch("main.set_content_identifier", side_effect=lambda path, ident, *args: stored_ids.__setitem__(Path(path).name, ident)), \
+             patch("main.set_image_metadata"), \
+             patch("main.set_video_metadata"):
+            summary = self.run_process(self_heal=True)
+        self.assertEqual(summary.get("restored"), 1)
+        self.assertEqual(stored_ids["IMG_0042.mov"], "ABC-123")
+        self.assertTrue((self.root / "MatchedMedia" / "IMG_0042.mov").is_file())
+
+    def test_preview_never_writes_live_photo_identifiers(self):
+        self.photo("IMG_0042.jpg")
+        (self.root / "IMG_0042.mov").write_bytes(b"video bytes")
+        self.sidecar("IMG_0042.jpg.json", title="IMG_0042.jpg")
+        with patch("main.get_content_identifier", side_effect=lambda path, *args: "ABC-123" if path.endswith(".jpg") else None), \
+             patch("main.set_content_identifier") as set_identifier:
+            summary = self.run_process(self_heal=True, dry_run=True)
+        self.assertEqual(summary.get("preview"), 1)
+        set_identifier.assert_not_called()
+        self.assertFalse((self.root / "MatchedMedia").exists())
+
+    def test_self_heal_never_strips_metadata_and_keeps_json_on_failure(self):
+        video = self.photo("clip.png")
+        self.sidecar("clip.png.json", "clip.png")
+        with patch("main._write_metadata_once", side_effect=RuntimeError("broken")), \
+             patch("main.run_exiftool") as exiftool, \
+             patch("main.set_image_metadata", side_effect=RuntimeError("still broken")):
+            summary = self.run_process(self_heal=True)
+        self.assertEqual(summary.get("error"), 1)
+        self.assertNotIn("restored", summary)
+        exiftool.assert_not_called()
+        self.assertTrue(video.is_file())
+        self.assertTrue((self.root / "clip.png.json").is_file())
+
+    def test_parallel_run_numbers_duplicate_names_instead_of_failing(self):
+        for index in range(8):
+            folder = self.root / f"Photos from {2010 + index}"
+            folder.mkdir()
+            Image.new("RGB", (16, 16), "red").save(folder / "IMG_0001.jpg")
+            (folder / "IMG_0001.jpg.json").write_text(json.dumps({"title": "IMG_0001.jpg", "photoTakenTime": {"timestamp": "1000000000"}}), encoding="utf-8")
+        summary = self.run_process(concurrency=4)
+        self.assertEqual(summary.get("restored"), 8)
+        self.assertNotIn("error", summary)
+        outputs = sorted(path.name for path in (self.root / "MatchedMedia").glob("IMG_0001*.jpg"))
+        self.assertEqual(len(outputs), 8)
+        self.assertIn("IMG_0001.jpg", outputs)
+
+    def test_parallel_processing_is_opt_in(self):
+        from main import _worker_count
+        self.assertEqual(_worker_count(None), 1)
+        self.assertEqual(_worker_count("not a number"), 1)
+        self.assertEqual(_worker_count(3), 3)
+        self.assertGreaterEqual(_worker_count("Auto"), 1)
+        self.assertLessEqual(_worker_count("Auto"), 4)
 
     def test_expanded_formats_support_matching(self):
         from matching import detect_media_extension, MEDIA_EXTENSIONS
@@ -1445,12 +1579,12 @@ class HardwareGovernorTests(unittest.TestCase):
         en_note = get_hardware_note("en")
         self.assertIn("Detected:", en_note)
         self.assertIn("threads", en_note)
-        self.assertIn("Adaptive Governor: Active", en_note)
+        self.assertIn("GB RAM", en_note)
 
         es_note = get_hardware_note("es")
         self.assertIn("Detectado:", es_note)
         self.assertIn("hilos", es_note)
-        self.assertIn("Gobernador adaptativo: Activo", es_note)
+        self.assertIn("GB RAM", es_note)
 
     def test_adaptive_governor_gentle_mode_on_high_cpu(self):
         from governor import AdaptiveGovernor
@@ -1487,15 +1621,65 @@ class TakeoutConsolidatorTests(unittest.TestCase):
 
     def test_is_takeout_partition(self):
         from consolidator import is_takeout_partition
-        p1 = self.root / "Takeout Part 01"
-        p1.mkdir()
-        self.assertTrue(is_takeout_partition(p1))
+        for name in ("Takeout Part 01", "Takeout", "Takeout 2", "Takeout (1)", "takeout-20240101T000000Z-001", "takeout-002"):
+            with self.subTest(name=name):
+                folder = self.root / name
+                folder.mkdir()
+                self.assertTrue(is_takeout_partition(folder))
+
+        for name in ("Random_Folder", "Party 2019", "Apartment", "Departures", "Takeout sushi night", "Takeout_Consolidated"):
+            with self.subTest(name=name):
+                folder = self.root / name
+                folder.mkdir()
+                self.assertFalse(is_takeout_partition(folder))
 
         p2 = self.root / "Random_Folder"
-        p2.mkdir()
-        self.assertFalse(is_takeout_partition(p2))
         (p2 / "Google Photos").mkdir()
         self.assertTrue(is_takeout_partition(p2))
+
+    def test_album_names_containing_part_are_not_detected_as_takeout_parts(self):
+        from consolidator import detect_multipart_takeout
+        google_photos = self.root / "Takeout" / "Google Photos"
+        for album in ("Birthday party", "Departure", "Photos from 2020"):
+            (google_photos / album).mkdir(parents=True)
+        _, partitions = detect_multipart_takeout(google_photos)
+        self.assertEqual(partitions, [])
+
+    def test_consolidation_keeps_supplemental_metadata_with_renamed_media(self):
+        from consolidator import consolidate_takeout_partitions
+
+        part1 = self.root / "Takeout 1" / "Google Photos" / "Vacation"
+        part2 = self.root / "Takeout 2" / "Google Photos" / "Vacation"
+        part1.mkdir(parents=True)
+        part2.mkdir(parents=True)
+        (part1 / "beach.jpg").write_bytes(b"image 1 content")
+        (part1 / "beach.jpg.supplemental-metadata.json").write_text('{"title": "beach.jpg", "n": 1}', encoding="utf-8")
+        (part2 / "beach.jpg").write_bytes(b"completely different image 2")
+        (part2 / "beach.jpg.supplemental-metadata.json").write_text('{"title": "beach.jpg", "n": 2}', encoding="utf-8")
+
+        merged_album = consolidate_takeout_partitions(self.root) / "Vacation"
+        self.assertEqual((merged_album / "beach(1).jpg").read_bytes(), b"completely different image 2")
+        self.assertIn('"n": 2', (merged_album / "beach(1).jpg.supplemental-metadata.json").read_text(encoding="utf-8"))
+        self.assertIn('"n": 1', (merged_album / "beach.jpg.supplemental-metadata.json").read_text(encoding="utf-8"))
+
+    def test_consolidation_dest_name_cannot_escape_the_root(self):
+        from consolidator import safe_dest_name
+        self.assertEqual(safe_dest_name("..\\..\\Windows"), "_.._Windows")
+        self.assertEqual(safe_dest_name("   "), "Takeout_Consolidated")
+        self.assertEqual(safe_dest_name(".."), "Takeout_Consolidated")
+
+    def test_preview_never_merges_takeout_parts(self):
+        for part in ("Takeout", "Takeout 2"):
+            folder = self.root / part / "Google Photos" / "Photos from 2020"
+            folder.mkdir(parents=True)
+            Image.new("RGB", (16, 16), "red").save(folder / f"{part}.jpg")
+            (folder / f"{part}.jpg.json").write_text(json.dumps({"title": f"{part}.jpg", "photoTakenTime": {"timestamp": "1000000000"}}), encoding="utf-8")
+        before = sorted(path.relative_to(self.root) for path in self.root.rglob("*"))
+        summary = mainProcess(str(self.root), RecordingWindow(), "", dry_run=True, merge_takeouts=True)
+        after = sorted(path.relative_to(self.root) for path in self.root.rglob("*"))
+        self.assertEqual(summary.get("preview"), 2)
+        self.assertEqual(before, after)
+        self.assertFalse((self.root / "Takeout_Consolidated").exists())
 
     def test_consolidate_multi_part_takeouts(self):
         from consolidator import consolidate_takeout_partitions
@@ -1565,10 +1749,13 @@ class Version32Tests(unittest.TestCase):
         from window import APP_VERSION
         self.assertEqual(APP_VERSION, "3.3")
 
-    def test_merge_takeouts_preference_validation(self):
+    def test_merge_takeouts_is_never_persisted(self):
         from preferences import validate_preferences
-        prefs = validate_preferences({"merge_takeouts": True})
-        self.assertTrue(prefs["merge_takeouts"])
+        prefs = validate_preferences({"merge_takeouts": True, "parallel": True, "self_heal": "yes", "cpu_threads": 64})
+        self.assertNotIn("merge_takeouts", prefs)
+        self.assertNotIn("cpu_threads", prefs)
+        self.assertNotIn("self_heal", prefs)
+        self.assertTrue(prefs["parallel"])
 
 
 class StreamCorruptionAndMotionPhotoRecoveryTests(unittest.TestCase):
@@ -1581,7 +1768,7 @@ class StreamCorruptionAndMotionPhotoRecoveryTests(unittest.TestCase):
     def run_process(self, **options):
         return mainProcess(str(self.root), self.window, "", **options)
 
-    def test_self_heal_rescues_truncated_mdat_atom_video(self):
+    def test_damaged_video_is_not_reported_as_restored_and_keeps_its_json(self):
         video = self.root / "truncated.mp4"
         video.write_bytes(b"damaged mp4 data")
         (self.root / "truncated.mp4.json").write_text(json.dumps({
@@ -1589,14 +1776,16 @@ class StreamCorruptionAndMotionPhotoRecoveryTests(unittest.TestCase):
             "photoTakenTime": {"timestamp": "1659463715"}
         }), encoding="utf-8")
 
-        with patch("main.set_video_metadata", side_effect=RuntimeError("ExifTool failed: Error: Truncated mdat atom")), \
-             patch("main.run_exiftool", side_effect=RuntimeError("Error: Truncated mdat atom")):
-            summary = self.run_process(self_heal=True)
+        for options in ({"self_heal": True}, {"force": True}):
+            with self.subTest(options=options), \
+                 patch("main.set_video_metadata", side_effect=RuntimeError("ExifTool failed: Error: Truncated mdat atom")), \
+                 patch("main.run_exiftool", side_effect=RuntimeError("Error: Truncated mdat atom")):
+                summary = self.run_process(**options)
+            self.assertNotIn("restored", summary)
+            self.assertTrue(video.is_file())
+            self.assertTrue((self.root / "truncated.mp4.json").is_file())
 
-        self.assertEqual(summary.get("restored"), 1)
-        self.assertAlmostEqual((self.root / "MatchedMedia" / "truncated.mp4").stat().st_mtime, 1659463715)
-
-    def test_self_heal_motion_photo_proceeds_even_if_container_drops_identifier(self):
+    def test_self_heal_motion_photo_without_identifiers_restores_only_the_photo(self):
         photo = self.root / "MVIMG_001.jpg"
         Image.new("RGB", (16, 16), "blue").save(photo)
         video = self.root / "MVIMG_001.mp4"
@@ -1606,16 +1795,16 @@ class StreamCorruptionAndMotionPhotoRecoveryTests(unittest.TestCase):
             "photoTakenTime": {"timestamp": "1600000000"}
         }), encoding="utf-8")
 
-        # Simulate companion pairing with synthetic ID, but reading back identifier returns None
         with patch("main.get_content_identifier", return_value=None), \
-             patch("main.set_content_identifier"), \
+             patch("main.set_content_identifier") as set_identifier, \
              patch("main.set_image_metadata"), \
              patch("main.set_video_metadata"):
             summary = self.run_process(self_heal=True)
 
         self.assertEqual(summary.get("restored"), 1)
+        set_identifier.assert_not_called()
         self.assertTrue((self.root / "MatchedMedia" / "MVIMG_001.jpg").is_file())
-        self.assertTrue((self.root / "MatchedMedia" / "MVIMG_001.mp4").is_file())
+        self.assertTrue(video.is_file())
 
     def test_self_heal_renames_jpeg_disguised_as_png_and_restores_without_error(self):
         # A file named Screenshot.png but whose content is actually a JPEG
@@ -1642,9 +1831,23 @@ class StreamCorruptionAndMotionPhotoRecoveryTests(unittest.TestCase):
         self.assertEqual(summary.get("restored"), 1)
         self.assertNotIn("error", summary)
 
+    def test_self_heal_keeps_a_truncated_json_that_may_still_hold_metadata(self):
+        photo = self.root / "IMG_20200101_120000.jpg"
+        Image.new("RGB", (16, 16), "green").save(photo, format="JPEG")
+        sidecar = self.root / "IMG_20200101_120000.jpg.json"
+        sidecar.write_text('{"title": "IMG_20200101_120000.jpg", "description": "Grandma 90th", "geoData": {"latitude": 41.38, "longitude": 2.17', encoding="utf-8")
+
+        summary = self.run_process(self_heal=True)
+        self.assertEqual(summary.get("restored"), 1)
+        self.assertTrue(sidecar.is_file())
+        self.assertIn("Grandma 90th", sidecar.read_text(encoding="utf-8"))
+
     def test_parse_filename_timestamp_snapchat_epoch(self):
         from metadata import parse_filename_timestamp
         self.assertEqual(parse_filename_timestamp("Snapchat-1482486059.mp4"), 1482486059)
+        self.assertEqual(parse_filename_timestamp("1482486059123.jpg"), 1482486059)
+        self.assertIsNone(parse_filename_timestamp("Invoice 1234567890 scan.jpg"))
+        self.assertIsNone(parse_filename_timestamp("call +1234567890.mp4"))
 
 
 class Version33EnterpriseFeaturesTests(unittest.TestCase):
@@ -1658,6 +1861,7 @@ class Version33EnterpriseFeaturesTests(unittest.TestCase):
         from journal import CrashProofReportJournal
         csv_file = self.root / "matching-journal.csv"
         journal = CrashProofReportJournal(csv_file)
+        self.addCleanup(journal.close)
         journal.record("sidecar.json", "photo.jpg", "restored", "exact", "Applied EXIF")
         self.assertEqual(journal.record_count, 1)
         with csv_file.open(encoding="utf-8-sig") as stream:
@@ -1732,8 +1936,8 @@ class Version33EnterpriseFeaturesTests(unittest.TestCase):
 
     def test_consolidate_custom_dest_folder_name(self):
         from consolidator import consolidate_takeout_partitions
-        p1 = self.root / "takeout-001" / "Photos"
-        p2 = self.root / "takeout-002" / "Photos"
+        p1 = self.root / "takeout-001" / "Google Photos"
+        p2 = self.root / "takeout-002" / "Google Photos"
         p1.mkdir(parents=True)
         p2.mkdir(parents=True)
         (p1 / "pic1.jpg").write_bytes(b"111")

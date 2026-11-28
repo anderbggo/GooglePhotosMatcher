@@ -125,6 +125,20 @@ def get_hardware_note(language="en"):
     return text(language, "hardware_note", **specs)
 
 
+def folder_summary(folder_path, threads=1):
+    """File count, size and rough time estimate for a folder, or None when it is empty or missing."""
+    metrics = inspect_folder_metrics(folder_path)
+    if not metrics or metrics["total_files"] == 0:
+        return None
+    threads = max(1, threads or 1)
+    return {
+        "total_files": metrics["total_files"],
+        "size_str": metrics["size_str"],
+        "eta": calculate_dynamic_eta(metrics["total_files"], threads=threads),
+        "threads": threads,
+    }
+
+
 def get_dynamic_folder_note(folder_path=None, threads=None, language="en"):
     """Generate dynamic folder metrics and real ETA based on selected folder and threads."""
     metrics = inspect_folder_metrics(folder_path)

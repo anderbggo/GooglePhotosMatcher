@@ -6,18 +6,23 @@ from pathlib import Path
 import shutil
 import re
 
+from matching import normalized_name, sidecar_media_name
+
+# Takeout parts are named "Takeout", "Takeout 2", "Takeout (1)", "Takeout Part 01",
+# "takeout-20240101T000000Z-001", etc. Other folders only count when they contain
+# a Google Photos export, so albums such as "Party" or "Takeout sushi" are never parts.
+_PART_NUMBER = r"(?:[\s_-]*(?:part[\s_-]*)?\(?\d+\)?)?"
 TAKEOUT_DIR_PATTERNS = (
-    re.compile(r"^takeout.*", re.IGNORECASE),
-    re.compile(r".*part.*", re.IGNORECASE),
-    re.compile(r".*google.*takeout.*", re.IGNORECASE),
+    re.compile(rf"(?:google[\s_-]*)?takeout{_PART_NUMBER}", re.IGNORECASE),
+    re.compile(r"takeout-\d{8}t\d{6}z(?:-\d+)?", re.IGNORECASE),
 )
 
 GOOGLE_PHOTOS_SUBDIRS = (
     "Google Photos",
     "Fotos de Google Fotos",
     "Google Fotos",
-    "Photos",
 )
+DEFAULT_DEST_NAME = "Takeout_Consolidated"
 
 
 def is_takeout_partition(directory: Path) -> bool:
@@ -30,7 +35,7 @@ def is_takeout_partition(directory: Path) -> bool:
     if name.endswith(("_consolidated", "_merged")):
         return False
     for pattern in TAKEOUT_DIR_PATTERNS:
-        if pattern.match(name):
+        if pattern.fullmatch(name):
             return True
     for sub in GOOGLE_PHOTOS_SUBDIRS:
         if (directory / sub).is_dir() or (directory / "Takeout" / sub).is_dir():
@@ -138,12 +143,26 @@ def _get_unique_target_path(target: Path) -> Path:
         counter += 1
 
 
-def consolidate_takeout_partitions(root_folder: Path, window=None, cancel_event=None, dest_folder_name="Takeout_Consolidated") -> Path:
+def safe_dest_name(name) -> str:
+    """Return a single folder name, never a path that escapes the Takeout root."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "")).strip().strip(".")
+    return name or DEFAULT_DEST_NAME
+
+
+def _renamed_sidecar(json_name: str, media_name: str, new_media_name: str) -> str:
+    """Rename a sidecar so it follows its renamed media, keeping suffixes such as .supplemental-metadata."""
+    if normalized_name(json_name).startswith(normalized_name(media_name)):
+        return new_media_name + json_name[len(media_name):]
+    return f"{new_media_name}.json"
+
+
+def consolidate_takeout_partitions(root_folder: Path, window=None, cancel_event=None, dest_folder_name=DEFAULT_DEST_NAME) -> Path:
     """Consolidate multiple Takeout partitions into a single unified directory structure.
 
     Combines split albums (e.g. 'Photos from 2020' split across Part 01 and Part 02),
-    couples media files with their matching JSON sidecars, and resolves collisions safely.
-    Returns the Path to the consolidated folder (or original root if no multi-parts found).
+    keeps media files with their matching JSON sidecars, and never overwrites a file.
+    Identical duplicates are left in their original part. Returns the consolidated
+    folder, or the original root when there is nothing to merge.
     """
     root = Path(root_folder).resolve()
     partitions = find_takeout_partitions(root)
@@ -158,8 +177,7 @@ def consolidate_takeout_partitions(root_folder: Path, window=None, cancel_event=
             except Exception:
                 pass
 
-    dest_dir_name = dest_folder_name.strip() if dest_folder_name and dest_folder_name.strip() else "Takeout_Consolidated"
-    dest_dir = root / dest_dir_name
+    dest_dir = root / safe_dest_name(dest_folder_name)
     dest_dir.mkdir(exist_ok=True)
     try:
         (dest_dir / ".gpm_consolidated").touch(exist_ok=True)
@@ -170,8 +188,7 @@ def consolidate_takeout_partitions(root_folder: Path, window=None, cancel_event=
 
     total_moved = 0
     total_skipped_dup = 0
-    # Map of (source_parent, source_filename) -> renamed_dest_stem_for_sidecar
-    rename_map = {}
+    total_failed = 0
 
     for part_idx, part in enumerate(partitions, start=1):
         if cancel_event is not None and cancel_event.is_set():
@@ -180,16 +197,19 @@ def consolidate_takeout_partitions(root_folder: Path, window=None, cancel_event=
 
         base = get_partition_base(part)
         log(f"Scanning partition {part_idx}/{len(partitions)}: {part.name}")
+        # (source folder, normalized media name) -> new media name, for media renamed after a collision
+        rename_map = {}
 
         try:
-            all_files = sorted(base.rglob("*"), key=lambda p: (p.suffix.lower() == ".json", p.name.casefold()))
+            # Media first, so sidecars can follow a renamed media file.
+            all_files = sorted(base.rglob("*"), key=lambda p: (p.suffix.lower() == ".json", str(p).casefold()))
         except OSError:
             continue
 
         for source_file in all_files:
             if cancel_event is not None and cancel_event.is_set():
                 break
-            if not source_file.is_file():
+            if source_file.is_symlink() or not source_file.is_file():
                 continue
 
             try:
@@ -199,14 +219,13 @@ def consolidate_takeout_partitions(root_folder: Path, window=None, cancel_event=
 
             dest_file = dest_dir / rel_path
             dest_file.parent.mkdir(parents=True, exist_ok=True)
+            is_json = source_file.suffix.lower() == ".json"
 
-            # Check if matching media was renamed previously
-            if source_file.suffix.lower() == ".json":
-                # Check if corresponding media had collision rename
-                media_key = (source_file.parent, source_file.stem)
-                if media_key in rename_map:
-                    new_stem = rename_map[media_key]
-                    dest_file = dest_file.parent / f"{new_stem}.json"
+            if is_json:
+                media_name = sidecar_media_name(source_file.name)[0]
+                new_media_name = rename_map.get((source_file.parent, normalized_name(media_name)))
+                if new_media_name:
+                    dest_file = dest_file.with_name(_renamed_sidecar(source_file.name, media_name, new_media_name))
 
             if dest_file.exists():
                 src_size, src_sample = _file_quick_hash(source_file)
@@ -215,25 +234,17 @@ def consolidate_takeout_partitions(root_folder: Path, window=None, cancel_event=
                     # Identical file already consolidated from an earlier partition
                     total_skipped_dup += 1
                     continue
-                else:
-                    # Content collision: assign unique numbered name
-                    new_dest_file = _get_unique_target_path(dest_file)
-                    if source_file.suffix.lower() != ".json":
-                        rename_map[(source_file.parent, source_file.name)] = new_dest_file.name
-                    dest_file = new_dest_file
+                new_dest_file = _get_unique_target_path(dest_file)
+                if not is_json:
+                    rename_map[(source_file.parent, normalized_name(source_file.name))] = new_dest_file.name
+                dest_file = new_dest_file
 
             try:
-                # Fast atomic move on the same filesystem; fallback to copy+delete
                 shutil.move(str(source_file), str(dest_file))
                 total_moved += 1
-            except OSError:
-                try:
-                    shutil.copy2(str(source_file), str(dest_file))
-                    source_file.unlink(missing_ok=True)
-                    total_moved += 1
-                except OSError:
-                    pass
+            except OSError as error:
+                total_failed += 1
+                log(f"ERROR: Could not move {source_file.name} during consolidation: {error}")
 
-    log(f"Takeout consolidation complete: {total_moved} files consolidated, {total_skipped_dup} identical duplicates skipped")
+    log(f"Takeout consolidation complete: {total_moved} files consolidated, {total_skipped_dup} identical duplicates left in their original part, {total_failed} failed")
     return dest_dir
-

@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import tkinter
 import tempfile
 import webbrowser
@@ -19,8 +20,8 @@ import PySimpleGUI as sg
 from PIL import Image
 
 from exiftool_runner import exiftool_batch, get_exiftool_path, resource_path, run_exiftool
-from governor import get_hardware_note
-from main import mainProcess
+from governor import folder_summary
+from main import _worker_count, mainProcess
 from metadata import set_image_metadata
 from preferences import (
     LANGUAGE_OPTIONS, LIGHT_PALETTE, PALETTES, THEME_OPTIONS,
@@ -66,6 +67,11 @@ def panel(content, pad=(24, 12), expand_y=False, background_color=None):
         element_justification="left",
         vertical_alignment="top",
     )
+
+
+def _pin(element, background_color):
+    """Like sg.pin (keeps a hidden element's place), but painted with the panel colour instead of the theme background."""
+    return sg.Column([[element, sg.Column([[]], pad=(0, 0), background_color=background_color)]], pad=(0, 0), background_color=background_color)
 
 
 def counter_column(label, key, color, palette=None):
@@ -210,6 +216,12 @@ def _style_native_controls(window):
     for option, value in (("background", palette["panel"]), ("foreground", palette["text"]), ("selectBackground", palette["accent"]), ("selectForeground", palette["on_accent"])):
         window.TKroot.option_add(f"*TCombobox*Listbox.{option}", value)
     window["-IN2-"].Widget.configure(relief="flat", highlightthickness=1, highlightbackground=palette["line"], highlightcolor=palette["accent"], insertbackground=palette["text"], background=palette["input_bg"], foreground=palette["text"], disabledbackground=palette["panel_alt"], disabledforeground=palette["muted"], readonlybackground=palette["input_bg"])
+    # Tk keeps the check box fill from the theme it was created with; repaint it for the current one.
+    for key in ADVANCED_OPTIONS:
+        try:
+            window[key].Widget.configure(selectcolor=palette["input_bg"], background=palette["panel"], foreground=palette["text"], activebackground=palette["panel"], activeforeground=palette["text"], highlightthickness=0)
+        except (KeyError, TypeError, AttributeError, tkinter.TclError):
+            pass
 
 
 def _set_autoscroll(window, enabled):
@@ -369,10 +381,7 @@ def _set_status(window, key=None, message=None, color="muted", progress=None, fi
 
 def _update_counters(window, summary):
     language = _window_language(window)
-    # Preview is not a restore, so preview counts are kept separate and
-    # are never added to the matched counter.
-    matched = summary.get("restored", 0) + summary.get("already_restored", 0)
-    for key, value in (("-MATCHED-", matched), ("-ERRORS-", summary.get("error", 0)), ("-UNMATCHED-", summary.get("unmatched", 0))):
+    for key, value in (("-MATCHED-", summary.get("restored", 0) + summary.get("already_restored", 0) + summary.get("preview", 0)), ("-ERRORS-", summary.get("error", 0)), ("-UNMATCHED-", summary.get("unmatched", 0))):
         window[key].update(format_number(value, language))
 
 
@@ -398,25 +407,16 @@ def _apply_preferences(window, values, persist=False):
             window[key].update(text(language, translation))
         except (KeyError, TypeError):
             pass
-    try:
-        window["-IN_PLACE-"].update(value=values.get("in_place", False), text=text(language, "in_place"))
-        window["-IN_PLACE-"].set_tooltip(text(language, "in_place_tip"))
-    except (KeyError, TypeError):
-        pass
-    try:
-        window["-SELF_HEAL-"].update(value=values.get("self_heal", True), text=text(language, "self_heal"))
-        window["-SELF_HEAL-"].set_tooltip(text(language, "self_heal_tip"))
-    except (KeyError, TypeError):
-        pass
-    try:
-        window["-MERGE_TAKEOUTS-"].update(value=values.get("merge_takeouts", False), text=text(language, "merge_takeouts"))
-        window["-MERGE_TAKEOUTS-"].set_tooltip(text(language, "merge_takeouts_tip"))
-    except (KeyError, TypeError):
-        pass
-    try:
-        window["-HARDWARE_NOTE-"].update(get_hardware_note(language))
-    except (KeyError, TypeError):
-        pass
+    for key, option, default in (("-IN_PLACE-", "in_place", False), ("-PARALLEL-", "parallel", False), ("-MERGE_TAKEOUTS-", "merge_takeouts", None)):
+        try:
+            # Merging is never persisted, so its checkbox keeps the current session value.
+            value = window[key].get() if default is None else values.get(option, default)
+            window[key].update(value=value, text=text(language, option))
+            window[key].set_tooltip(text(language, f"{option}_tip"))
+        except (KeyError, TypeError, AttributeError):
+            pass
+    _update_advanced_toggle(window)
+    _show_folder_summary(window)
     for key, options, selected in (("-THEME-", THEME_OPTIONS, values["theme"]), ("-LANGUAGE-", LANGUAGE_OPTIONS, values["language"])):
         labels = _choice_labels(language, options)
         window[key].update(values=labels, value=labels[options.index(selected)])
@@ -479,11 +479,12 @@ def build_window(preferences=None):
         [sg.Text(text(language, "folder"), key="-FOLDER_LABEL-", font=(FONT, 11, "bold"), background_color=palette["panel"], pad=((0, 0), (0, 10)))],
         [sg.Input(key="-IN2-", size=(46, 1), expand_x=True, border_width=0, enable_events=True, pad=((0, 12), (0, 0))),
          sg.FolderBrowse(text(language, "browse"), key="-BROWSE_FOLDER-", target="-IN2-", size=(15, 1), button_color=(palette["text"], palette["panel_alt"]))],
-        [
-            sg.Checkbox(text(language, "in_place"), key="-IN_PLACE-", default=preferences.get("in_place", False), enable_events=True, font=(FONT, 10), background_color=palette["panel"], text_color=palette["text"], tooltip=text(language, "in_place_tip"), pad=((0, 16), (8, 0))),
-            sg.Checkbox(text(language, "self_heal"), key="-SELF_HEAL-", default=preferences.get("self_heal", True), enable_events=True, font=(FONT, 10), background_color=palette["panel"], text_color=palette["text"], tooltip=text(language, "self_heal_tip"), pad=((0, 16), (8, 0))),
-            sg.Checkbox(text(language, "merge_takeouts"), key="-MERGE_TAKEOUTS-", default=preferences.get("merge_takeouts", False), enable_events=True, font=(FONT, 10), background_color=palette["panel"], text_color=palette["text"], tooltip=text(language, "merge_takeouts_tip"), pad=((0, 0), (8, 0))),
-        ],
+        [sg.Text(_advanced_label(language, 0, False), key="-ADVANCED_TOGGLE-", enable_events=True, font=(FONT, 10), text_color=palette["muted"], background_color=palette["panel"], pad=((0, 0), (10, 0)))],
+        [_pin(sg.Column([
+            [sg.Checkbox(text(language, "in_place"), key="-IN_PLACE-", default=preferences.get("in_place", False), enable_events=True, font=(FONT, 10), background_color=palette["panel"], text_color=palette["text"], tooltip=text(language, "in_place_tip"), pad=((0, 0), (6, 0)))],
+            [sg.Checkbox(text(language, "merge_takeouts"), key="-MERGE_TAKEOUTS-", default=False, enable_events=True, font=(FONT, 10), background_color=palette["panel"], text_color=palette["text"], tooltip=text(language, "merge_takeouts_tip"), pad=((0, 0), (4, 0)))],
+            [sg.Checkbox(text(language, "parallel"), key="-PARALLEL-", default=preferences.get("parallel", False), enable_events=True, font=(FONT, 10), background_color=palette["panel"], text_color=palette["text"], tooltip=text(language, "parallel_tip"), pad=((0, 0), (4, 0)))],
+        ], key="-ADVANCED-", visible=False, background_color=palette["panel"], pad=((16, 0), (0, 0))), palette["panel"])],
     ], pad=(28, 12), background_color=palette["panel"])
     actions = panel([[
         sg.Button(text(language, "match"), key="Match", size=(15, 1), font=(FONT, 11, "bold"), border_width=0, pad=((0, 12), (0, 0))),
@@ -503,10 +504,10 @@ def build_window(preferences=None):
     ]], pad=(28, 16), background_color=palette["input_bg"])
     status = panel([
         [sg.Text(text(language, "activity"), key="-ACTIVITY_LABEL-", font=(FONT, 11, "bold"), background_color=palette["panel"], pad=((0, 0), (0, 4)))],
-        [sg.Text(get_hardware_note(language), key="-HARDWARE_NOTE-", font=(FONT, 9), text_color=palette["muted"], background_color=palette["panel"], pad=((0, 0), (0, 6)))],
+        [_pin(sg.Text("", key="-FOLDER_NOTE-", visible=False, font=(FONT, 9), text_color=palette["muted"], background_color=palette["panel"], pad=((0, 0), (0, 6))), palette["panel"])],
         [sg.Text(text(language, "ready"), key="-PROGRESS_LABEL-", size=(72, 2), expand_x=True, font=(FONT, 10), background_color=palette["panel"], text_color=palette["muted"], pad=((0, 0), (0, 6)))],
         [sg.ProgressBar(100, orientation="h", size=(48, 8), expand_x=True, border_width=0, bar_color=(palette["accent"], palette["panel_alt"]), key="-PROGRESS_BAR-", pad=((0, 0), (0, 12)))],
-        [sg.Multiline(size=(74, 6), key="-LOG-", expand_x=True, expand_y=True, autoscroll=True, disabled=True, border_width=0, background_color=palette["input_bg"], text_color=palette["text"], font=("Consolas" if platform.system() == "Windows" else "Menlo", 10))],
+        [sg.Multiline(size=(74, 3), key="-LOG-", expand_x=True, expand_y=True, autoscroll=True, disabled=True, border_width=0, background_color=palette["input_bg"], text_color=palette["text"], font=("Consolas" if platform.system() == "Windows" else "Menlo", 10))],
     ], pad=(28, 12), expand_y=True, background_color=palette["panel"])
     footer = panel([[
         sg.Button(text(language, "results"), key="Results", size=(18, 1), disabled=True, button_color=(palette["text"], palette["panel_alt"]), pad=((0, 12), (0, 0))),
@@ -526,10 +527,16 @@ def build_window(preferences=None):
         [sg.HorizontalSeparator(key="-BOTTOM_LINE-", color=palette["line"], pad=(0, 0))],
         [footer],
     ], expand_x=True, expand_y=True, background_color=palette["panel"], pad=(0, 0))]]
-    window = sg.Window(f"Google Photos Matcher v{APP_VERSION}", layout, icon=icon_path if platform.system() == "Windows" else None, finalize=True, background_color=palette["bg"], size=(900, 680), resizable=True, enable_close_attempted_event=True, margins=(0, 0))
-    window.TKroot.minsize(780, 640)
+    window = sg.Window(f"Google Photos Matcher v{APP_VERSION}", layout, icon=icon_path if platform.system() == "Windows" else None, finalize=True, background_color=palette["bg"], size=(900, 760), resizable=True, enable_close_attempted_event=True, margins=(0, 0))
+    window.TKroot.minsize(780, 720)
     window.gpm_preferences, window.gpm_language, window.gpm_palette = preferences, language, palette
     window.gpm_summary, window.gpm_log = {}, deque(maxlen=1000)
+    window.gpm_advanced_open, window.gpm_folder_summary = False, None
+    try:
+        window["-ADVANCED_TOGGLE-"].set_cursor("hand2")
+    except Exception:
+        pass
+    _update_advanced_toggle(window)
     window.gpm_status = {"key": "ready", "message": None, "color": "muted"}
     _capture_color_roles(window, palette)
     _style_native_controls(window)
@@ -539,19 +546,11 @@ def build_window(preferences=None):
 
 def _set_busy(window, busy):
     palette = _window_palette(window)
-    for key in ("Preview", "Match", "-IN2-", "-BROWSE_FOLDER-"):
+    for key in ("Preview", "Match", "-IN2-", "-BROWSE_FOLDER-", "-IN_PLACE-", "-MERGE_TAKEOUTS-", "-PARALLEL-"):
         try:
             window[key].update(disabled=busy)
         except (KeyError, TypeError):
             pass
-    try:
-        window["-IN_PLACE-"].update(disabled=busy)
-    except (KeyError, TypeError):
-        pass
-    try:
-        window["-SELF_HEAL-"].update(disabled=busy)
-    except (KeyError, TypeError):
-        pass
     window["Match"].update(button_color=(palette["muted"], palette["panel_alt"]) if busy else (palette["on_accent"], palette["accent"]))
     window["Cancel"].update(disabled=not busy)
     if busy:
@@ -610,8 +609,7 @@ def _build_multipart_dialog(window, root_parent: Path, partitions: list[Path]):
         [sg.Multiline(parts_summary, size=(66, min(5, max(3, len(partitions)))), disabled=True, no_scrollbar=len(partitions) <= 5, font=("Consolas" if platform.system() == "Windows" else "Courier", 9), background_color=palette["panel_alt"], text_color=palette["text"], border_width=0, pad=((0, 0), (0, 12)))],
         [sg.Text(text(language, "multipart_folder_name_label"), font=(FONT, 10, "bold"), text_color=palette["text"], background_color=palette["panel"], pad=((0, 0), (0, 4)))],
         [sg.Input(default_name, key="-DEST_NAME-", size=(46, 1), font=(FONT, 10), text_color=palette["text"], background_color=palette["input_bg"], border_width=0, pad=((0, 0), (0, 4)))],
-        [sg.Text(text(language, "multipart_parent_hint", parent=str(root_parent)), font=(FONT, 8), text_color=palette["muted"], background_color=palette["panel"], pad=((0, 0), (0, 12)))],
-        [sg.Checkbox(text(language, "multipart_consolidate_now"), default=False, key="-NOW-", font=(FONT, 9), text_color=palette["text"], background_color=palette["panel"], pad=((0, 0), (0, 14)))],
+        [sg.Text(text(language, "multipart_parent_hint", parent=str(root_parent)), font=(FONT, 8), text_color=palette["muted"], background_color=palette["panel"], pad=((0, 0), (0, 16)))],
         [sg.Push(background_color=palette["panel"]),
          sg.Button(text(language, "multipart_skip"), key="Skip", size=(14, 1), button_color=(palette["text"], palette["panel_alt"]), pad=((0, 12), (0, 0))),
          sg.Button(text(language, "multipart_confirm"), key="Confirm", size=(22, 1), bind_return_key=True, button_color=(palette["on_accent"], palette["accent"]))],
@@ -636,13 +634,61 @@ def _prompt_multipart_dialog(window, root_parent: Path, partitions: list[Path]):
         if event == "Confirm":
             dest_name = values.get("-DEST_NAME-", "").strip()
             dest_name = re.sub(r'[<>:"/\\|?*]', '_', dest_name)
-            if not dest_name:
-                dest_name = "Takeout_Consolidated"
-            consolidate_now = bool(values.get("-NOW-", False))
-            return True, dest_name, consolidate_now
-        return False, "", False
+            return True, dest_name or "Takeout_Consolidated"
+        return False, ""
     finally:
         dialog.close()
+
+
+ADVANCED_OPTIONS = ("-IN_PLACE-", "-MERGE_TAKEOUTS-", "-PARALLEL-")
+
+
+def _advanced_label(language, active, is_open):
+    label = text(language, "advanced_active", count=active) if active else text(language, "advanced")
+    arrow = "\u25be" if is_open else "\u25b8"
+    return f"{arrow} {label}"
+
+
+def _update_advanced_toggle(window):
+    """Show how many advanced options are on, so a remembered setting is never hidden silently."""
+    try:
+        active = sum(bool(window[key].get()) for key in ADVANCED_OPTIONS)
+        window["-ADVANCED_TOGGLE-"].update(_advanced_label(_window_language(window), active, getattr(window, "gpm_advanced_open", False)))
+    except (KeyError, TypeError, AttributeError):
+        pass
+
+
+def _show_folder_summary(window):
+    values = getattr(window, "gpm_folder_summary", None)
+    try:
+        if not isinstance(values, dict):
+            window["-FOLDER_NOTE-"].update(visible=False)
+            return
+        language = _window_language(window)
+        note = text(language, "folder_dynamic_note", total_files=format_number(values["total_files"], language), size_str=values["size_str"], eta=values["eta"])
+        window["-FOLDER_NOTE-"].update(note, visible=True)
+    except (KeyError, TypeError, AttributeError):
+        pass
+
+
+def _scan_selected_folder(window, folder_str, generation, is_current, parallel=False, delay=0.6):
+    """Background folder summary; skipped when the path changed meanwhile or is a whole drive."""
+    try:
+        time.sleep(delay)
+        if not folder_str or not is_current(generation):
+            return
+        folder = Path(folder_str).expanduser().resolve()
+        if not folder.is_dir() or folder == Path(folder.anchor):
+            return
+        from consolidator import detect_multipart_takeout
+        from journal import detect_prior_progress
+        summary = folder_summary(str(folder), threads=_worker_count("Auto" if parallel else None))
+        audit = detect_prior_progress(folder)
+        root_parent, partitions = detect_multipart_takeout(folder)
+        if is_current(generation):
+            window.write_event_value("-AUTO_DETECT_RESULT-", (summary, audit, str(root_parent), len(partitions)))
+    except Exception:
+        pass
 
 
 def run_app():
@@ -652,7 +698,9 @@ def run_app():
     closing = False
     summary = {}
     results_folder = ""
+    run_in_place = False
     force_folder = None
+    scan_generation = 0
     while True:
         event, values = window.read()
         running = worker is not None and worker.is_alive()
@@ -681,12 +729,10 @@ def run_app():
             cancel_event.clear()
             summary = {}
             window.gpm_summary = summary
-            in_place = bool(values.get("-IN_PLACE-", False))
-            self_heal = bool(values.get("-SELF_HEAL-", True))
-            # Preview is read only, so it never consolidates Takeout parts.
-            is_preview = event == "Preview"
-            merge_takeouts = bool(values.get("-MERGE_TAKEOUTS-", False)) and not is_preview
-            results_folder = str(folder.resolve()) if in_place else str(folder.resolve() / "MatchedMedia")
+            run_in_place = bool(values.get("-IN_PLACE-", False))
+            merge_takeouts = bool(values.get("-MERGE_TAKEOUTS-", False))
+            parallel = bool(values.get("-PARALLEL-", False))
+            results_folder = str(folder.resolve()) if run_in_place else str(folder.resolve() / "MatchedMedia")
             _set_busy(window, True)
             window["Report"].update(disabled=True)
             window["Results"].update(disabled=True)
@@ -699,145 +745,69 @@ def run_app():
                 window[key].update("0")
             _set_status(window, key="scanning", color="text")
             window["-PROGRESS_BAR-"].update(0)
-            # Default is 1 worker. Auto multithread is opt-in only after
-            # the shared session fix is proven, so do not pass Auto here.
-            worker = threading.Thread(target=mainProcess, args=(str(folder), window, ""), kwargs={"dry_run": is_preview, "cancel_event": cancel_event, "in_place": in_place, "self_heal": self_heal, "merge_takeouts": merge_takeouts, "concurrency": "1", "custom_consolidated_name": getattr(window, "gpm_custom_consolidated_name", None), **({"force": True} if event == "Force" else {})}, daemon=True)
+            # Extra recoveries (dates from filenames, Live Photo identifiers...) are part of Force match.
+            options = {"dry_run": event == "Preview", "cancel_event": cancel_event, "in_place": run_in_place, "self_heal": event == "Force", "merge_takeouts": merge_takeouts, "concurrency": "Auto" if parallel else None, "custom_consolidated_name": getattr(window, "gpm_custom_consolidated_name", None)}
+            if event == "Force":
+                options["force"] = True
+            worker = threading.Thread(target=mainProcess, args=(str(folder), window, ""), kwargs=options, daemon=True)
             worker.start()
         elif event == "-IN2-":
-            folder_str = values.get("-IN2-", "").strip()
-            def _async_scan_and_detect(f_path, lang):
-                try:
-                    from governor import get_dynamic_folder_note
-                    from journal import detect_prior_progress
-                    from consolidator import detect_multipart_takeout
-                    folder_obj = Path(f_path).resolve()
-                    if folder_obj.is_dir():
-                        note = get_dynamic_folder_note(f_path, language=lang)
-                        audit = detect_prior_progress(folder_obj)
-                        window.write_event_value("-AUTO_DETECT_RESULT-", (note, audit))
-                        root_parent, partitions = detect_multipart_takeout(folder_obj)
-                        if len(partitions) > 1:
-                            window.write_event_value("-PROMPT_MULTIPART-", (str(root_parent), [str(p) for p in partitions]))
-                except Exception:
-                    pass
-
-            threading.Thread(target=_async_scan_and_detect, args=(folder_str, _window_language(window)), daemon=True).start()
-        elif event == "-PROMPT_MULTIPART-":
-            root_parent_str, parts_list = values[event]
-            prompted = getattr(window, "gpm_prompted_multiparts", None)
-            if prompted is None:
-                prompted = set()
-                window.gpm_prompted_multiparts = prompted
-            if root_parent_str not in prompted:
-                prompted.add(root_parent_str)
-                current_in2 = values.get("-IN2-", "").strip()
-                if current_in2:
-                    try:
-                        prompted.add(str(Path(current_in2).resolve()))
-                    except Exception:
-                        pass
-
-                parent_path = Path(root_parent_str)
-                parts_paths = [Path(p) for p in parts_list]
-                confirmed, dest_name, consolidate_now = _prompt_multipart_dialog(window, parent_path, parts_paths)
-                lang = _window_language(window)
-                if confirmed:
-                    window.gpm_custom_consolidated_name = dest_name
-                    window["-MERGE_TAKEOUTS-"].update(True)
-                    preferences = dict(window.gpm_preferences)
-                    preferences["merge_takeouts"] = True
-                    window.gpm_preferences = preferences
-                    try:
-                        save_preferences(preferences)
-                    except OSError:
-                        pass
-
-                    if consolidate_now:
-                        _set_busy(window, True)
-                        _set_status(window, message=text(lang, "multipart_merging_status", count=len(parts_paths), dest=dest_name), color="accent")
-                        _append_log(window, f"Consolidating {len(parts_paths)} Takeout partitions into '{dest_name}'...")
-
-                        def _do_consolidation(p_root, d_name):
-                            try:
-                                from consolidator import consolidate_takeout_partitions
-                                new_root = consolidate_takeout_partitions(p_root, window, cancel_event, dest_folder_name=d_name)
-                                window.write_event_value("-CONSOLIDATION_DONE-", str(new_root))
-                            except Exception as err:
-                                window.write_event_value("-CONSOLIDATION_ERROR-", str(err))
-
-                        threading.Thread(target=_do_consolidation, args=(parent_path, dest_name), daemon=True).start()
-                    else:
-                        _append_log(window, f"Multi-part merge enabled: will consolidate {len(parts_paths)} parts into '{dest_name}' when Match is clicked.")
+            # A merge prepared for another folder must not carry over to this one.
+            if values.get("-MERGE_TAKEOUTS-"):
+                window["-MERGE_TAKEOUTS-"].update(False)
+                _update_advanced_toggle(window)
+            window.gpm_folder_summary = None
+            _show_folder_summary(window)
+            # Typing fires one event per key: wait until the path settles before scanning it.
+            scan_generation += 1
+            threading.Thread(target=_scan_selected_folder, args=(window, values.get("-IN2-", "").strip(), scan_generation, lambda generation: generation == scan_generation, bool(values.get("-PARALLEL-", False))), daemon=True).start()
+        elif event == "-ADVANCED_TOGGLE-":
+            window.gpm_advanced_open = not getattr(window, "gpm_advanced_open", False)
+            window["-ADVANCED-"].update(visible=window.gpm_advanced_open)
+            _update_advanced_toggle(window)
+        elif event == "-MERGE_TAKEOUTS-":
+            if values[event] and not running:
+                from consolidator import detect_multipart_takeout
+                folder = Path(values.get("-IN2-", "").strip()).expanduser()
+                root_parent, partitions = detect_multipart_takeout(folder) if values.get("-IN2-", "").strip() and folder.is_dir() else (folder, [])
+                confirmed = False
+                if len(partitions) < 2:
+                    _append_log(window, text(_window_language(window), "merge_no_parts"))
                 else:
+                    confirmed, dest_name = _prompt_multipart_dialog(window, root_parent, partitions)
+                    if confirmed:
+                        window.gpm_custom_consolidated_name = dest_name
+                        # The parts live in this folder, so it is the one to merge and match.
+                        window["-IN2-"].update(str(root_parent))
+                if not confirmed:
                     window["-MERGE_TAKEOUTS-"].update(False)
-                    preferences = dict(window.gpm_preferences)
-                    preferences["merge_takeouts"] = False
-                    window.gpm_preferences = preferences
-                    try:
-                        save_preferences(preferences)
-                    except OSError:
-                        pass
-                    _append_log(window, text(lang, "multipart_skipped_log"))
-        elif event == "-CONSOLIDATION_DONE-":
-            new_root_str = values[event]
-            _set_busy(window, False)
-            window["-IN2-"].update(new_root_str)
-            lang = _window_language(window)
-            _set_status(window, key="ready", color="success")
-            _append_log(window, text(lang, "multipart_done_log", dest=Path(new_root_str).name))
-
-            def _rescan(f_path, l):
-                try:
-                    from governor import get_dynamic_folder_note
-                    from journal import detect_prior_progress
-                    folder_obj = Path(f_path).resolve()
-                    if folder_obj.is_dir():
-                        note = get_dynamic_folder_note(f_path, language=l)
-                        audit = detect_prior_progress(folder_obj)
-                        window.write_event_value("-AUTO_DETECT_RESULT-", (note, audit))
-                except Exception:
-                    pass
-
-            threading.Thread(target=_rescan, args=(new_root_str, lang), daemon=True).start()
-        elif event == "-CONSOLIDATION_ERROR-":
-            err_msg = values[event]
-            _set_busy(window, False)
-            _set_status(window, message=f"Consolidation error: {err_msg}", color="danger")
-            _append_log(window, f"ERROR: Multi-part consolidation failed: {err_msg}")
+            _update_advanced_toggle(window)
         elif event == "-AUTO_DETECT_RESULT-":
-            note, audit = values[event]
-            try:
-                window["-HARDWARE_NOTE-"].update(note)
-            except Exception:
-                pass
+            folder_info, audit, root_parent_str, part_count = values[event]
+            window.gpm_folder_summary = folder_info
+            _show_folder_summary(window)
+            if running:
+                continue
+            lang = _window_language(window)
+            hinted = getattr(window, "gpm_multipart_hinted", None)
+            if hinted is None:
+                hinted = window.gpm_multipart_hinted = set()
+            if part_count > 1 and root_parent_str not in hinted:
+                hinted.add(root_parent_str)
+                _append_log(window, text(lang, "multipart_hint", count=part_count))
             if audit and not audit.get("error"):
                 if audit.get("has_prior_report"):
-                    window["-MATCHED-"].update(format_number(audit["prior_restored"], _window_language(window)))
-                    window["-ERRORS-"].update(format_number(audit["prior_errors"], _window_language(window)))
-                    window["-UNMATCHED-"].update(format_number(audit["standalone_media"], _window_language(window)))
+                    window["-MATCHED-"].update(format_number(audit["prior_restored"], lang))
+                    window["-ERRORS-"].update(format_number(audit["prior_errors"], lang))
+                    window["-UNMATCHED-"].update(format_number(audit["standalone_media"], lang))
                     _append_log(window, f"Auto-detected prior progress: {audit['prior_restored']} restored, {audit['prior_errors']} errors, {audit['pending_sidecars']} pending sidecars, {audit['standalone_media']} standalone media.")
                 elif audit.get("total_media", 0) > 0:
-                    window["-UNMATCHED-"].update(format_number(audit["standalone_media"], _window_language(window)))
-        elif event == "-IN_PLACE-":
+                    window["-UNMATCHED-"].update(format_number(audit["standalone_media"], lang))
+        elif event in ("-IN_PLACE-", "-PARALLEL-"):
             preferences = dict(window.gpm_preferences)
-            preferences["in_place"] = bool(values["-IN_PLACE-"])
+            preferences[{"-IN_PLACE-": "in_place", "-PARALLEL-": "parallel"}[event]] = bool(values[event])
             window.gpm_preferences = preferences
-            try:
-                save_preferences(preferences)
-            except OSError as error:
-                _append_log(window, text("en", "preferences_failed", detail=error))
-        elif event == "-SELF_HEAL-":
-            preferences = dict(window.gpm_preferences)
-            preferences["self_heal"] = bool(values["-SELF_HEAL-"])
-            window.gpm_preferences = preferences
-            try:
-                save_preferences(preferences)
-            except OSError as error:
-                _append_log(window, text("en", "preferences_failed", detail=error))
-        elif event == "-MERGE_TAKEOUTS-":
-            preferences = dict(window.gpm_preferences)
-            preferences["merge_takeouts"] = bool(values["-MERGE_TAKEOUTS-"])
-            window.gpm_preferences = preferences
+            _update_advanced_toggle(window)
             try:
                 save_preferences(preferences)
             except OSError as error:
@@ -872,12 +842,19 @@ def run_app():
         elif event == "-UPDATE_SUMMARY-":
             summary = values[event]
             window.gpm_summary = summary
+            if summary.get("root"):
+                # Merging Takeout parts changes the folder that was actually processed.
+                results_folder = summary["root"] if run_in_place else str(Path(summary["root"]) / "MatchedMedia")
+                if force_folder is not None:
+                    force_folder = Path(summary["root"])
+                if not summary.get("dry_run") and window["-MERGE_TAKEOUTS-"].get() is True:
+                    window["-IN2-"].update(summary["root"])
+                    window["-MERGE_TAKEOUTS-"].update(False)
+                    _update_advanced_toggle(window)
             _update_counters(window, summary)
-            # Preview has no report and no restored files, so keep the
-            # Report and Results buttons disabled after a preview.
-            is_preview_summary = bool(summary.get("dry_run"))
-            window["Report"].update(disabled=is_preview_summary or not summary.get("report"))
-            window["Results"].update(disabled=is_preview_summary)
+            window["Report"].update(disabled=False)
+            # Preview restores nothing, so there are no results to open yet.
+            window["Results"].update(disabled=bool(summary.get("dry_run")))
             _refresh_button_feedback(window)
         elif event == "-UPDATE_DONE-":
             label = "cancelled" if summary.get("cancelled") else "preview_done" if summary.get("dry_run") else "done"

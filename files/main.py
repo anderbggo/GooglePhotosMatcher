@@ -1,20 +1,17 @@
-import concurrent.futures
 import csv
 import itertools
 import json
 import math
 import os
-import re
 import shutil
 import tempfile
 import threading
 import time
-import uuid
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from exiftool_runner import exiftool_batch, run_exiftool, shared_exiftool_batch
+from exiftool_runner import exiftool_batch, exiftool_thread_pool, run_exiftool
 from journal import CrashProofReportJournal
 from matching import (
     IMAGE_EXTENSIONS,
@@ -153,6 +150,10 @@ def _plan(root, edited_word, window, cancel_event, force=False, self_heal=False)
                                     "geoData": {"latitude": 0.0, "longitude": 0.0, "altitude": 0.0},
                                 }
                                 task["details"] = "Self-healed: recovered metadata from filename/container (corrupted JSON sidecar)"
+                                # A damaged but non-empty JSON may still hold GPS or a description: never delete it.
+                                if json_path.stat().st_size > 0:
+                                    task["keep_sidecars"] = True
+                                    task["details"] += "; damaged JSON kept"
                     if data is None:
                         raise json_err
                 if not isinstance(data, dict):
@@ -219,7 +220,7 @@ def _plan(root, edited_word, window, cancel_event, force=False, self_heal=False)
             except (OSError, ValueError, TypeError, OverflowError) as error:
                 task.update(status="error", details=str(error), match_failed=isinstance(error, AmbiguousMatchError))
 
-    _resolve_cross_folder_matches(tasks, matchers, root)
+    _resolve_cross_folder_matches(tasks, matchers, root, force)
     if force:
         _force_sources(tasks, matchers, root)
     claims = defaultdict(list)
@@ -232,6 +233,8 @@ def _plan(root, edited_word, window, cancel_event, force=False, self_heal=False)
         if all(owner["metadata"] == owners[0]["metadata"] for owner in owners):
             for owner in owners[1:]:
                 owners[0]["json_paths"].extend(owner["json_paths"])
+                if owner.get("keep_sidecars"):
+                    owners[0]["keep_sidecars"] = True
                 owner.update(status="skipped", details=f"Duplicate sidecar for {source.name}")
         else:
             for owner in owners:
@@ -239,64 +242,49 @@ def _plan(root, edited_word, window, cancel_event, force=False, self_heal=False)
     return tasks, matchers
 
 
-def _resolve_cross_folder_matches(tasks, matchers, root):
-    """Resolves multi-part Takeout archive splits and album-vs-year partitions across folders."""
+def _same_family(first, second):
+    first, second = first.casefold(), second.casefold()
+    return first == second or any(first in family and second in family for family in (IMAGE_EXTENSIONS, VIDEO_EXTENSIONS))
+
+
+def _resolve_cross_folder_matches(tasks, matchers, root, force=False):
+    """Pair failed sidecars with media split into another folder.
+
+    Same-named sibling folders (Takeout parts) are always tried; the global unique-stem
+    search across unrelated folders is a guess and only runs during Force match.
+    """
     claimed = {path for task in tasks for path in (task["source"], task["raw"]) if path is not None}
-    unclaimed = {}
-    for folder, matcher in matchers.items():
-        for name in sorted(matcher.names):
-            media_path = folder / name
-            if media_path not in claimed:
-                unclaimed[media_path] = folder
+    # Media named by a sidecar in its own folder belongs to that sidecar, even if it failed.
     for task in tasks:
-        if not task.get("match_failed"):
+        folder = task["json_path"].parent
+        name = normalized_name(sidecar_media_name(task["json_path"].name)[0])
+        claimed.update(folder / filename for filename in matchers[folder].by_normalized_name.get(name, ()))
+    unclaimed = [folder / name for folder, matcher in matchers.items() for name in sorted(matcher.names) if folder / name not in claimed]
+    for task in tasks:
+        if not task.get("match_failed") or "metadata" not in task:
             continue
         json_path = task["json_path"]
         title = task.get("title", "")
-        names = {sidecar_media_name(json_path.name)[0], title}
-        stems = {normalized_name(os.path.splitext(n)[0]) for n in names if n}
-
-        # Strategy A: Subpath Sibling Match (Multi-Part Archive Splits)
+        names = {name for name in (sidecar_media_name(json_path.name)[0], title) if name}
+        stems = {normalized_name(os.path.splitext(name)[0]) for name in names}
+        title_extension = os.path.splitext(title)[1]
+        candidates = [
+            path for path in unclaimed
+            if path not in claimed
+            and path.parent != json_path.parent
+            and (path.name in names or normalized_name(path.stem) in stems)
+            and _same_family(path.suffix, title_extension)
+        ]
         folder_name = json_path.parent.name.casefold()
-        subpath_candidates = [
-            media_path for media_path in unclaimed
-            if media_path not in claimed
-            and media_path.parent != json_path.parent
-            and media_path.parent.name.casefold() == folder_name
-            and (media_path.name in names or normalized_name(media_path.stem) in stems)
-        ]
-        if len(subpath_candidates) == 1:
-            source = subpath_candidates[0]
-            claimed.add(source)
-            task.update(
-                status="pending", source=source, media=str(source.relative_to(root)),
-                rule="cross-part subpath match", match_failed=False,
-                details="; ".join(filter(None, (task["details"], f"Resolved across parts from {source.parent.name}"))),
-            )
+        sibling_candidates = [path for path in candidates if path.parent.name.casefold() == folder_name]
+        if len(sibling_candidates) == 1:
+            source, rule, details = sibling_candidates[0], "cross-part folder", f"Resolved across Takeout parts from {sibling_candidates[0].parent.relative_to(root)}"
+        elif force and not sibling_candidates and len(candidates) == 1:
+            source, rule, details = candidates[0], "force: other folder", f"Force match: used {candidates[0].relative_to(root)} for {title}"
+        else:
             continue
-
-        # Strategy B: Global Unique Stem Match (Album vs Year Folders)
-        title_ext = os.path.splitext(title)[1].casefold()
-        stem_candidates = [
-            media_path for media_path in unclaimed
-            if media_path not in claimed
-            and media_path.parent != json_path.parent
-            and normalized_name(media_path.stem) in stems
-            and (
-                media_path.suffix.casefold() == title_ext
-                or (title_ext in IMAGE_EXTENSIONS and media_path.suffix.casefold() in IMAGE_EXTENSIONS)
-                or (title_ext in VIDEO_EXTENSIONS and media_path.suffix.casefold() in VIDEO_EXTENSIONS)
-            )
-        ]
-        if len(stem_candidates) == 1:
-            source = stem_candidates[0]
-            claimed.add(source)
-            task.update(
-                status="pending", source=source, media=str(source.relative_to(root)),
-                rule="cross-folder stem match", match_failed=False,
-                details="; ".join(filter(None, (task["details"], f"Resolved from {source.parent.name}"))),
-            )
-
+        claimed.add(source)
+        task.update(status="pending", source=source, media=str(source.relative_to(root)), rule=rule, match_failed=False, details=details)
 
 def _force_sources(tasks, matchers, root):
     """Pair failed sidecars with the only unclaimed file sharing their name but not their extension."""
@@ -325,47 +313,34 @@ def _force_sources(tasks, matchers, root):
 
 def _free_names(destinations, reserved=None):
     """Add the same (n) suffix to every destination so grouped files keep matching names."""
-    reserved = reserved if reserved is not None else set()
+    reserved = reserved or ()
     for number in itertools.count():
         candidates = [path if number == 0 else path.with_name(f"{path.stem}({number}){path.suffix}") for path in destinations]
         if not any(path.exists() or path in reserved for path in candidates):
             return candidates
 
 
-def _reserve_task_destinations(task, root, reserved, in_place=False, force=False):
-    """Reserve destination names for one task, under the caller held lock.
+class _DestinationReservations:
+    """Hands out free output names so parallel workers never pick the same destination."""
 
-    Returns a list of (source, destination) pairs. Destinations are added to
-    the reserved set, so no other worker thread can pick the same name.
-    In-place mode returns source paths as destinations and reserves nothing.
-    """
-    if in_place:
-        items = [(task["source"], task["source"])]
-        if task["companion"] is not None:
-            items.append((task["companion"], task["companion"]))
-        if task["raw"] is not None:
-            items.append((task["raw"], task["raw"]))
-        return items
-    subfolder = (FORCED_FOLDER,) if force else ()
-    output = root.joinpath(task.get("output_folder", "MatchedMedia"), *subfolder)
-    destinations = [output / task["source"].name]
-    if task["companion"] is not None:
-        destinations.append(output / task["companion"].name)
-    if task["raw"] is not None:
-        destinations.append(root.joinpath("EditedRaw", *subfolder, task["raw"].name))
-    sources = [task["source"]]
-    if task["companion"] is not None:
-        sources.append(task["companion"])
-    if task["raw"] is not None:
-        sources.append(task["raw"])
-    free = _free_names(destinations, reserved=reserved)
-    for destination in free:
-        reserved.add(destination)
-    return list(zip(sources, free))
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.paths = set()
+
+    def reserve(self, destinations):
+        with self.lock:
+            candidates = _free_names(destinations, self.paths)
+            self.paths.update(candidates)
+            return candidates
+
+    def release(self, destinations):
+        with self.lock:
+            self.paths.difference_update(destinations)
 
 
-def _fix_extensions(task, self_heal=False, reserved=None):
+def _fix_extensions(task, self_heal=False, reservations=None):
     """Rename media whose content belongs to another format; returns the renames for rollback."""
+    reservations = reservations or _DestinationReservations()
     renamed = []
     try:
         for key in ("source", "raw"):
@@ -375,10 +350,11 @@ def _fix_extensions(task, self_heal=False, reserved=None):
             actual = detect_media_extension(path)
             if not actual or same_media_type(actual, path.suffix):
                 continue
-            target = _free_names([path.with_suffix(actual)], reserved=reserved)[0]
-            _move_no_replace(path, target)
-            if reserved is not None:
-                reserved.add(target)
+            target = reservations.reserve([path.with_suffix(actual)])[0]
+            try:
+                _move_no_replace(path, target)
+            finally:
+                reservations.release([target])
             renamed.append((key, target, path))
             task[key] = target
             prefix = "Self-healed" if self_heal else "Force match"
@@ -400,7 +376,7 @@ def _give_up(task):
     task.update(status="unmatched", details=details, force_failed=True)
 
 
-def _confirmed_companion(task, matcher, claimed_sources, exiftool_path, self_heal=False):
+def _companion_candidate(task, matcher, claimed_sources):
     source = task["source"]
     if source.suffix.casefold() not in IMAGE_EXTENSIONS:
         return None
@@ -411,51 +387,36 @@ def _confirmed_companion(task, matcher, claimed_sources, exiftool_path, self_hea
     if len(candidates) > 1:
         task["details"] = "Multiple companion videos; automatic pairing skipped"
         return None
-    companion = candidates[0]
+    return candidates[0]
+
+
+def _confirm_companion(task, companion, exiftool_path, self_heal=False, dry_run=False):
+    """Pair a Live Photo video only when both halves carry the same identifier.
+
+    Self-heal may copy an identifier that exists on one half to the other, but never invents one.
+    """
+    source = task["source"]
     try:
         image_identifier = get_content_identifier(str(source), exiftool_path)
         video_identifier = get_content_identifier(str(companion), exiftool_path)
         if image_identifier and image_identifier == video_identifier:
             task["identifier"] = image_identifier
             return companion
-        if self_heal:
-            if not image_identifier and not video_identifier:
-                new_id = str(uuid.uuid4()).upper()
-                try:
-                    set_content_identifier(str(companion), new_id, exiftool_path)
-                    try:
-                        set_content_identifier(str(source), new_id, exiftool_path)
-                    except Exception:
-                        pass
-                    task["identifier"] = new_id
-                    task["identifier_synthetic"] = True
-                    task["details"] = "; ".join(filter(None, (task["details"], "Self-healed: generated Live Photo identifier")))
-                    return companion
-                except Exception:
-                    pass
-            elif image_identifier and not video_identifier:
-                try:
-                    set_content_identifier(str(companion), image_identifier, exiftool_path)
-                    task["identifier"] = image_identifier
-                    task["details"] = "; ".join(filter(None, (task["details"], "Self-healed: synchronized Live Photo identifier to video")))
-                    return companion
-                except Exception:
-                    pass
-            elif not image_identifier and video_identifier:
-                try:
-                    set_content_identifier(str(source), video_identifier, exiftool_path)
-                    task["identifier"] = video_identifier
-                    task["details"] = "; ".join(filter(None, (task["details"], "Self-healed: synchronized Live Photo identifier to image")))
-                    return companion
-                except Exception:
-                    pass
+        if self_heal and bool(image_identifier) != bool(video_identifier):
+            identifier = image_identifier or video_identifier
+            target = companion if image_identifier else source
+            if not dry_run:
+                set_content_identifier(str(target), identifier, exiftool_path)
+            task["identifier"] = identifier
+            action = "would copy" if dry_run else "copied"
+            task["details"] = "; ".join(filter(None, (task["details"], f"Self-healed: {action} Live Photo identifier to {target.name}")))
+            return companion
         if not image_identifier:
             return None
         task["details"] = "Live Photo identifiers are missing or different; video left untouched"
     except (OSError, ValueError, RuntimeError) as error:
         task["details"] = f"Live Photo check skipped: {error}"
     return None
-
 
 def _safe_parent(destination, root):
     if not destination.is_relative_to(root) or not destination.resolve().is_relative_to(root):
@@ -494,8 +455,10 @@ def _write_metadata(path, metadata, exiftool_path, preserve_identifier=False, fo
 def _force_write(path, metadata, exiftool_path, preserve_identifier, first_error, self_heal=False):
     errors = [str(first_error)]
     writer = set_video_metadata if path.suffix.casefold() in VIDEO_EXTENSIONS else set_image_metadata
-    # Stripping metadata would destroy the Live Photo identifier.
-    for label, cleanup in FORCE_STEPS[:1] if preserve_identifier else FORCE_STEPS:
+    # Stripping metadata would destroy the Live Photo identifier; self-heal never strips existing metadata.
+    steps = FORCE_STEPS[:1] if preserve_identifier or self_heal else FORCE_STEPS
+    prefix = "Self-healed" if self_heal else "Force match"
+    for label, cleanup in steps:
         descriptor, name = tempfile.mkstemp(prefix=".gpm-force-", suffix=path.suffix, dir=path.parent)
         os.close(descriptor)
         temporary = Path(name)
@@ -503,25 +466,15 @@ def _force_write(path, metadata, exiftool_path, preserve_identifier, first_error
             shutil.copy2(path, temporary)
             if cleanup:
                 run_exiftool(str(temporary), ["-overwrite_original", "-m", *cleanup], exiftool_path)
-            writer(str(temporary), metadata["latitude"], metadata["longitude"], metadata["altitude"], metadata["timestamp"], metadata["description"], exiftool_path=exiftool_path, extra_options=("-m", "-api", "LargeFileSupport=1"))
+            writer(str(temporary), metadata["latitude"], metadata["longitude"], metadata["altitude"], metadata["timestamp"], metadata["description"], exiftool_path=exiftool_path, extra_options=("-m",))
             os.replace(temporary, path)
             warning = setWindowsTime(str(path), metadata["timestamp"])
-            prefix = "Self-healed" if self_heal else "Force match"
             return "; ".join(filter(None, (f"{prefix}: {label}", warning)))
         except Exception as error:
             errors.append(f"{label}: {error}")
         finally:
             temporary.unlink(missing_ok=True)
-    prefix = "Self-healing" if self_heal else "Force match"
-    if any(
-        any(frag.lower() in err.lower() for frag in ("truncated mdat atom", "format error in file", "file is empty", "no writable tags set", "corrupted", "not a valid png", "not a valid jpeg", "looks more like"))
-        for err in errors
-    ) or self_heal:
-        warning = setWindowsTime(str(path), metadata["timestamp"])
-        res_prefix = "Self-healed" if self_heal else "Force match"
-        return "; ".join(filter(None, (f"{res_prefix}: applied filesystem timestamp (metadata container write skipped)", warning)))
-    raise RuntimeError(f"{prefix} failed: " + "; ".join(errors))
-
+    raise RuntimeError(("Self-healing failed: " if self_heal else "Force match failed: ") + "; ".join(errors))
 
 def _write_metadata_once(path, metadata, exiftool_path, preserve_identifier=False):
     if path.suffix.casefold() == ".mkv":
@@ -542,13 +495,10 @@ def _write_metadata_once(path, metadata, exiftool_path, preserve_identifier=Fals
     return setWindowsTime(str(path), metadata["timestamp"])
 
 
-def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=False, reserved_destinations=None):
-    if reserved_destinations is not None:
-        items = list(reserved_destinations)
-        for source, _ in items:
-            if not source.is_file() or source.is_symlink():
-                raise FileNotFoundError(f"Original media is missing or unsafe: {source.name}")
-    elif in_place:
+def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=False, reservations=None):
+    reservations = reservations or _DestinationReservations()
+    reserved = []
+    if in_place:
         items = [(task["source"], task["source"])]
         if task["companion"] is not None:
             items.append((task["companion"], task["companion"]))
@@ -565,23 +515,25 @@ def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=F
             items.append((task["companion"], output / task["companion"].name))
         if task["raw"] is not None:
             items.append((task["raw"], root.joinpath("EditedRaw", *subfolder, task["raw"].name)))
-        items = list(zip([source for source, _ in items], _free_names([destination for _, destination in items])))
-        for source, destination in items:
-            _safe_parent(destination, root)
-            if destination.exists():
-                raise FileExistsError(f"Output already exists; nothing overwritten: {destination.relative_to(root)}")
-            if not source.is_file() or source.is_symlink():
-                raise FileNotFoundError(f"Original media is missing or unsafe: {source.name}")
-            if source.stat().st_dev != destination.parent.stat().st_dev:
-                raise OSError("Output folders must be on the same filesystem; media will not be copied")
-    if reserved_destinations is not None and not in_place:
-        for source, destination in items:
-            _safe_parent(destination, root)
-            if destination.exists():
-                raise FileExistsError(f"Output already exists; nothing overwritten: {destination.relative_to(root)}")
-            if source.stat().st_dev != destination.parent.stat().st_dev:
-                raise OSError("Output folders must be on the same filesystem; media will not be copied")
-    sidecars = [(path, path.read_bytes(), path.stat()) for path in task.get("json_paths", [task["json_path"]])]
+        items = list(zip([source for source, _ in items], reservations.reserve([destination for _, destination in items])))
+        reserved = [destination for _, destination in items]
+        try:
+            for source, destination in items:
+                _safe_parent(destination, root)
+                if destination.exists():
+                    raise FileExistsError(f"Output already exists; nothing overwritten: {destination.relative_to(root)}")
+                if not source.is_file() or source.is_symlink():
+                    raise FileNotFoundError(f"Original media is missing or unsafe: {source.name}")
+                if source.stat().st_dev != destination.parent.stat().st_dev:
+                    raise OSError("Output folders must be on the same filesystem; media will not be copied")
+        except Exception:
+            reservations.release(reserved)
+            raise
+    try:
+        sidecars = [] if task.get("keep_sidecars") else [(path, path.read_bytes(), path.stat()) for path in task.get("json_paths", [task["json_path"]])]
+    except Exception:
+        reservations.release(reserved)
+        raise
     moved = []
     deleted = []
     warnings = []
@@ -590,10 +542,7 @@ def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=F
             identifier = task.get("identifier") if source in (task["source"], task["companion"]) else None
             warning = _write_metadata(source, task["metadata"], exiftool_path, preserve_identifier=bool(identifier), force=force, self_heal=self_heal)
             if identifier and get_content_identifier(str(source), exiftool_path) != identifier:
-                if self_heal or force or task.get("identifier_synthetic"):
-                    warning = "; ".join(filter(None, (warning, "Self-healed: restored metadata; Live Photo identifier not preserved by container")))
-                else:
-                    raise RuntimeError("Live Photo identifier changed during metadata writing; media left in original folder")
+                raise RuntimeError("Live Photo identifier changed during metadata writing; media left in original folder")
             if warning:
                 warnings.append(warning)
         if not in_place:
@@ -603,6 +552,7 @@ def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=F
         for sidecar in sidecars:
             sidecar[0].unlink()
             deleted.append(sidecar)
+        reservations.release(reserved)
         return True, warnings
     except Exception as error:
         rollback_errors = []
@@ -611,6 +561,7 @@ def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=F
                 _move_no_replace(destination, source)
             except OSError as rollback_error:
                 rollback_errors.append(str(rollback_error))
+        reservations.release(reserved)
         for path, content, original_stat in deleted:
             try:
                 with path.open("xb") as stream:
@@ -623,9 +574,12 @@ def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=F
         raise
 
 
-def _report(root, records, in_place=False):
-    folder = root if in_place else root / "MatchedMedia"
-    _safe_parent(folder / "matching-report.csv", root)
+def _report(root, records, in_place=False, folder=None):
+    if folder is None:
+        folder = root if in_place else root / "MatchedMedia"
+        _safe_parent(folder / "matching-report.csv", root)
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
     descriptor, filename = tempfile.mkstemp(prefix="matching-report-", suffix=".csv", dir=folder)
     with os.fdopen(descriptor, "w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=("json", "media", "details"))
@@ -639,15 +593,34 @@ def _report(root, records, in_place=False):
     return filename
 
 
+def _worker_count(concurrency):
+    """Map the concurrency option to a worker count; anything unset or invalid means sequential."""
+    if isinstance(concurrency, str):
+        if concurrency.strip().casefold().startswith("auto"):
+            # ExifTool writes are disk-bound (and scanned by antivirus); more workers than this slows runs down.
+            return max(1, min(4, (os.cpu_count() or 1) // 4))
+        concurrency = concurrency.strip()
+        if not concurrency.isdigit():
+            return 1
+    try:
+        return max(1, int(concurrency or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, cancel_event=None, force=False, in_place=False, self_heal=False, merge_takeouts=False, concurrency=None, custom_consolidated_name=None):
     try:
         root = Path(browserPath).expanduser().resolve(strict=True)
         if not root.is_dir() or root.name in {"MatchedMedia", "EditedRaw"}:
             raise ValueError("Select the original Takeout folder, not an output folder")
-        if merge_takeouts and not dry_run:
-            from consolidator import consolidate_takeout_partitions
-            dest_name = custom_consolidated_name or getattr(window, "gpm_custom_consolidated_name", "Takeout_Consolidated") if window else "Takeout_Consolidated"
-            root = consolidate_takeout_partitions(root, window, cancel_event, dest_folder_name=dest_name)
+        if merge_takeouts:
+            from consolidator import consolidate_takeout_partitions, find_takeout_partitions
+            if dry_run:
+                partitions = find_takeout_partitions(root)
+                if len(partitions) > 1:
+                    log(window, f"Preview: {len(partitions)} Takeout parts would be merged before matching; nothing was moved")
+            else:
+                root = consolidate_takeout_partitions(root, window, cancel_event, dest_folder_name=custom_consolidated_name or "Takeout_Consolidated")
         tasks, matchers = _plan(root, editedW.strip(), window, cancel_event, force, self_heal)
         if force:
             for task in tasks:
@@ -666,69 +639,27 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
         counts["unmatched"] = sum(folder / name not in covered for folder, matcher in matchers.items() for name in matcher.names)
         window.write_event_value("-UPDATE_COUNTS-", dict(counts))
 
-        if dry_run:
-            # Preview is read only. No consolidation above, no journal, no
-            # report, no folder creation, no ExifTool companion check, and
-            # no metadata writing. Mark the plan and return early.
-            cancelled = cancel_event is not None and cancel_event.is_set()
-            for task in tasks:
-                if task["status"] == "pending":
-                    if cancelled:
-                        task.update(status="cancelled", details="Cancelled before writing")
-                    else:
-                        task["status"] = "preview"
-            records = list(tasks)
-            for folder, matcher in matchers.items():
-                for name in sorted(matcher.names):
-                    if folder / name not in covered:
-                        records.append({"json": "", "media": str((folder / name).relative_to(root)), "status": "unmatched", "rule": "", "details": "No confirmed metadata match; original left untouched"})
-            preview_counts = dict(Counter(record["status"] for record in records))
-            preview_counts["unmatched"] = sum(1 for record in records if record["status"] == "unmatched")
-            summary = dict(Counter(record["status"] for record in records))
-            summary.update(report=None, journal=None, dry_run=True, cancelled=cancelled)
-            log(window, f"Preview: {summary.get('preview', 0)} files would be restored, {summary.get('error', 0)} errors, {summary.get('unmatched', 0)} unmatched. No files were changed.")
-            window.write_event_value("-UPDATE_COUNTS-", preview_counts)
-            window.write_event_value("-UPDATE_PROGRESS-", (100, "Preview complete"))
-            window.write_event_value("-UPDATE_SUMMARY-", summary)
-            window.write_event_value("-UPDATE_DONE-", (summary.get("preview", 0), summary.get("error", 0)))
-            return summary
-
-        # Determine worker concurrency from user preferences / slot.
-        # Default is 1 worker. Auto multithread is opt-in only, and it is
-        # treated as 1 here until the shared session fix is proven.
-        if concurrency is None or concurrency == 1 or concurrency == "1":
-            max_workers = 1
-        elif isinstance(concurrency, str):
-            if concurrency.lower().startswith("auto"):
-                max_workers = 1
-            else:
-                match = re.search(r"\d+", concurrency)
-                max_workers = int(match.group(0)) if match else 1
-                if max_workers < 1:
-                    max_workers = 1
-        else:
-            max_workers = max(1, int(concurrency))
-
-        # Real-time anti-corruption report journal (immediately synced to disk)
-        journal_dir = root if in_place else root / "MatchedMedia"
-        journal_dir.mkdir(parents=True, exist_ok=True)
-        journal_path = journal_dir / "matching-journal.csv"
-        journal = CrashProofReportJournal(journal_path)
+        max_workers = _worker_count(concurrency)
+        # Preview never writes anything, not even the journal.
+        journal = None
+        journal_path = None
+        if not dry_run:
+            journal_dir = root if in_place else root / "MatchedMedia"
+            _safe_parent(journal_dir / "matching-journal.csv", root)
+            journal_path = journal_dir / "matching-journal.csv"
+            journal = CrashProofReportJournal(journal_path)
 
         from governor import AdaptiveGovernor
         governor = AdaptiveGovernor()
-
-        count_lock = threading.Lock()
-        companion_lock = threading.Lock()
-        progress_lock = threading.Lock()
-        destination_lock = threading.Lock()
-        reserved_destinations = set()
+        reservations = _DestinationReservations()
+        state_lock = threading.Lock()
         completed_count = 0
         last_progress_update = 0.0
 
-        def _process_single_task(task, index=0):
+        def _process_single_task(task):
             nonlocal completed_count, last_progress_update
-            governor.govern()
+            if max_workers > 1:
+                governor.govern()
             if cancel_event is not None and cancel_event.is_set():
                 if task["status"] == "pending":
                     task.update(status="cancelled", details="Cancelled before writing")
@@ -737,23 +668,23 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
                 renamed = []
                 try:
                     if (force or self_heal) and not dry_run:
-                        with destination_lock:
-                            renamed = _fix_extensions(task, self_heal=self_heal and not force, reserved=reserved_destinations)
-                    if not dry_run:
-                        with companion_lock:
-                            task["companion"] = _confirmed_companion(task, matchers[task["source"].parent], claimed_sources, exiftoolPath, self_heal)
-                            if task["companion"] is not None:
-                                claimed_sources.add(task["companion"])
-                                if task["companion"] not in covered:
-                                    covered.add(task["companion"])
-                                    with count_lock:
-                                        counts["unmatched"] -= 1
+                        renamed = _fix_extensions(task, self_heal and not force, reservations)
+                    with state_lock:
+                        companion = _companion_candidate(task, matchers[task["source"].parent], claimed_sources)
+                        if companion is not None:
+                            claimed_sources.add(companion)
+                    confirmed = _confirm_companion(task, companion, exiftoolPath, self_heal, dry_run) if companion is not None else None
+                    with state_lock:
+                        if companion is not None and confirmed is None:
+                            claimed_sources.discard(companion)
+                        task["companion"] = confirmed
+                        if confirmed is not None and confirmed not in covered:
+                            covered.add(confirmed)
+                            counts["unmatched"] -= 1
                     if dry_run:
                         task["status"] = "preview"
                     else:
-                        with destination_lock:
-                            reserved = _reserve_task_destinations(task, root, reserved_destinations, in_place=in_place, force=force)
-                        created, warnings = _restore(task, root, exiftoolPath, force, in_place, self_heal, reserved_destinations=reserved)
+                        created, warnings = _restore(task, root, exiftoolPath, force, in_place, self_heal, reservations)
                         task["status"] = "restored" if created else "already_restored"
                         task["details"] = "; ".join(filter(None, (task["details"], *warnings)))
                 except Exception as error:
@@ -764,53 +695,53 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
                         task["details"] += f"; could not restore original file name: {rename_error}"
                     if force:
                         _give_up(task)
-                with count_lock:
+                with state_lock:
                     counts[task["status"]] += 1
+                if journal is not None:
+                    journal.record(task.get("json", ""), task.get("media", ""), task.get("status", ""), task.get("rule", ""), task.get("details", ""))
 
-                # Crash-safe incremental journal write
-                journal.record(
-                    task.get("json", ""),
-                    task.get("media", ""),
-                    task.get("status", ""),
-                    task.get("rule", ""),
-                    task.get("details", ""),
-                )
-
-            with progress_lock:
+            with state_lock:
                 completed_count += 1
                 now = time.monotonic()
-                if max_workers == 1 or (now - last_progress_update) >= 0.05 or completed_count == total:
+                publish = max_workers == 1 or (now - last_progress_update) >= 0.05 or completed_count == total
+                if publish:
                     last_progress_update = now
-                    with count_lock:
-                        counts_snapshot = dict(counts)
-                    window.write_event_value("-UPDATE_COUNTS-", counts_snapshot)
-                    window.write_event_value("-UPDATE_PROGRESS-", (round(completed_count * 100 / total, 1), task["media"] or task["json"]))
+                    snapshot = dict(counts)
+                    progress = round(completed_count * 100 / total, 1)
+            if publish:
+                window.write_event_value("-UPDATE_COUNTS-", snapshot)
+                window.write_event_value("-UPDATE_PROGRESS-", (progress, task["media"] or task["json"]))
             log(window, f"{task['status'].upper()}: {task['media'] or task['json']}" + (f" | {task['details']}" if task["details"] else ""))
             return task
 
-        if max_workers > 1:
-            # One shared ExifTool session for the whole pool, guarded by a
-            # lock inside ExifToolSession.execute. Do not open a batch per
-            # task, that starts and closes a process for every file.
-            with shared_exiftool_batch():
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        try:
+            if max_workers > 1:
+                with exiftool_thread_pool(max_workers) as executor:
                     list(executor.map(_process_single_task, tasks))
-        else:
-            with exiftool_batch():
-                for index, task in enumerate(tasks):
-                    _process_single_task(task, index=index)
+            else:
+                with exiftool_batch():
+                    for task in tasks:
+                        _process_single_task(task)
 
-        records = list(tasks)
-        for folder, matcher in matchers.items():
-            for name in sorted(matcher.names):
-                if folder / name not in covered:
-                    unmatched_rec = {"json": "", "media": str((folder / name).relative_to(root)), "status": "unmatched", "rule": "", "details": "No confirmed metadata match; original left untouched"}
-                    records.append(unmatched_rec)
-                    journal.record("", unmatched_rec["media"], "unmatched", "", unmatched_rec["details"])
+            records = list(tasks)
+            for folder, matcher in matchers.items():
+                for name in sorted(matcher.names):
+                    if folder / name not in covered:
+                        unmatched_record = {"json": "", "media": str((folder / name).relative_to(root)), "status": "unmatched", "rule": "", "details": "No confirmed metadata match; original left untouched"}
+                        records.append(unmatched_record)
+                        if journal is not None:
+                            journal.record("", unmatched_record["media"], "unmatched", "", unmatched_record["details"])
+        finally:
+            if journal is not None:
+                journal.close()
 
-        report_path = _report(root, records, in_place=in_place)
+        # Preview writes nothing inside the Takeout folder; its error report goes to the temp folder.
+        report_folder = Path(tempfile.gettempdir()) / "GPMatcher" if dry_run else None
+        report_path = _report(root, records, in_place=in_place, folder=report_folder)
         summary = dict(Counter(record["status"] for record in records))
-        summary.update(report=report_path, journal=str(journal_path), dry_run=dry_run, cancelled=cancel_event is not None and cancel_event.is_set())
+        summary.update(report=report_path, root=str(root), dry_run=dry_run, cancelled=cancel_event is not None and cancel_event.is_set())
+        if journal_path is not None:
+            summary["journal"] = str(journal_path)
         log(window, f"Report: {report_path}")
         window.write_event_value("-UPDATE_SUMMARY-", summary)
         window.write_event_value("-UPDATE_DONE-", (summary.get("restored", 0), summary.get("error", 0)))

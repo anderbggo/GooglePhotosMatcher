@@ -38,7 +38,7 @@ def detect_media_extension(filepath):
         return ".mkv"
     if header.startswith(b"GIF87a") or header.startswith(b"GIF89a"):
         return ".gif"
-    if header.startswith(b"BM"):
+    if header.startswith(b"BM") and len(header) >= 14 and header[6:10] == b"\x00\x00\x00\x00":
         return ".bmp"
     if header[:4] == b"RIFF" and header[8:12] == b"AVI ":
         return ".avi"
@@ -201,10 +201,10 @@ class MediaMatcher:
                         compare_stem = re.sub(r"\(\d+\)$", "", stem) if duplicate else stem
                         compare_target = re.sub(r"\(\d+\)$", "", target_stem) if duplicate else target_stem
                         shorter = min(len(compare_stem), len(compare_target))
-                        if extension == target_extension and (shorter in (46, 47, 50, 51) or (shorter >= 30 and (compare_stem.startswith(compare_target) or compare_target.startswith(compare_stem)))):
+                        if extension == target_extension and shorter in (46, 47, 50, 51):
                             if compare_stem.startswith(compare_target) or compare_target.startswith(compare_stem):
                                 truncated_matches.add(name)
-                    elif (len(target) in (46, 47, 50, 51) or len(target) >= 30) and normalized_name(name).startswith(normalized_name(target)):
+                    elif len(target) in (46, 47, 50, 51) and normalized_name(name).startswith(normalized_name(target)):
                         truncated_matches.add(name)
             if len(truncated_matches) > 1:
                 raise AmbiguousMatchError(truncated_matches)
