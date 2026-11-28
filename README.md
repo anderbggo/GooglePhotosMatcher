@@ -20,9 +20,18 @@ Windows 64-bit. Portable: no installation, Python, or separate ExifTool setup re
 
 When you download media from Google Photos via Takeout, the files lose important metadata such as the date taken and GPS coordinates. Google stores this data separately in `.json` sidecar files.
 
-**GPMatcher** reads those JSONs and writes metadata directly into the original photos and videos. Successfully restored media are moved into a single flat `MatchedMedia` folder, while original versions of edited photos go into `EditedRaw`; the export's year/album subfolders are not recreated. If two files share a name, the later one gets a number (`photo(1).jpg`). JSON sidecars are deleted after a successful restoration; failed or unmatched media and their JSON remain in their original folders.
+**GPMatcher** reads those JSONs and writes metadata directly into the original photos and videos. By default, successfully restored media are moved into a single flat `MatchedMedia` folder, while original versions of edited photos go into `EditedRaw`. Alternatively, enabling **in-place mode** preserves your entire folder structure: media files remain in their original year and album folders, metadata is merged directly into them, and no output folders are created. If two files share a name, the later one gets a number (`photo(1).jpg`). JSON sidecars are deleted after a successful restoration; failed or unmatched media and their JSON remain in their original folders.
 
-**Make a backup before using Match or Force match.** There is no automatic copy or undo: if writing fails partway through, some metadata may already have changed. Force match may remove existing camera or lens metadata as a last resort. The app displays a confirmation before every Match or Force match run; Preview does not modify or move media.
+**Advanced options** (collapsed under the folder field; the defaults are the recommended setup, and the link shows how many options are on):
+- **Keep files in original folders (in-place):** described above; remembered between sessions.
+- **Merge Takeout parts into one folder** (never remembered): when the selected folder contains several Takeout parts (`Takeout`, `Takeout 2`, `takeout-...-001`, or folders containing `Google Photos`), enabling it asks for confirmation and a folder name; on Match, the parts' files are moved into that combined folder before restoring so split years and albums are joined. Only useful together with in-place mode, since files split between parts are matched anyway. Nothing is overwritten: different files with the same name get a number and keep their JSON; identical duplicates stay in their original part. Preview never moves files.
+- **Parallel processing** (off by default): processes a few files at once, each worker with its own persistent ExifTool. The gain depends on the disk and antivirus.
+
+Media and JSON split into same-named folders of different Takeout parts (e.g. `Takeout/…/Photos from 2020` and `Takeout 2/…/Photos from 2020`) are matched automatically, and the activity log mentions when several parts are found. Guessing across unrelated folders only happens during Force match.
+
+During Match, a `matching-journal.csv` in the output folder records every processed file as it happens, so progress is not lost if the app is closed unexpectedly.
+
+**Make a backup before using Match or Force match.** There is no automatic copy or undo: if writing fails partway through, some metadata may already have changed. Force match may remove existing camera or lens metadata as a last resort. The app displays a confirmation before every Match or Force match run; Preview does not modify, move, or create anything in the selected folder (its report is saved in the system's temporary folder).
 
 Matching uses both the JSON filename and its `title`, including numbered duplicates, supplemental metadata suffixes, case differences, Unicode normalization, edited versions, and recognizable Takeout truncation patterns. Ambiguous matches are reported instead of guessed.
 
@@ -40,7 +49,7 @@ Matching uses both the JSON filename and its `title`, including numbered duplica
 
 4. Click **Preview** to inspect the matching plan without writing media, or **Match** to process it. Before Match starts, the app recommends a backup and asks for explicit confirmation. **Cancel** stops after the current file is completed.
 
-5. Restored media appear in `MatchedMedia`; original versions of edited photos are stored in `EditedRaw`. JSON files for successful matches are deleted, not copied into the output. Failed media stay in their original folders with their JSON. Click **Open results** or **Open report** to inspect the output. The CSV report lists errors and failed Force match attempts, with the JSON, affected media, and cause. Failed Force match attempts count as unmatched but are included in the CSV. Successful matches, previews, skipped sidecars, and other unmatched media are omitted; the Matched, Errors and Unmatched counters still show the complete summary. If there are no reportable failures, the CSV contains its column headers only.
+5. Restored media appear in `MatchedMedia` (or remain in their original subfolders when in-place mode is enabled); original versions of edited photos are stored in `EditedRaw`. JSON files for successful matches are deleted, not copied into the output. Failed media stay in their original folders with their JSON. Click **Open results** or **Open report** to inspect the output. The CSV report lists errors and failed Force match attempts, with the JSON, affected media, and cause. Failed Force match attempts count as unmatched but are included in the CSV. Successful matches, previews, skipped sidecars, and other unmatched media are omitted; the Matched, Errors and Unmatched counters still show the complete summary. If there are no reportable failures, the CSV contains its column headers only.
 
 6. If a Match run ends with errors or unmatched files, a **Force match** button appears. See [Force match](#force-match) below.
 
@@ -54,10 +63,13 @@ The **Force match** button only appears after a normal Match run that ended with
 
 - **Wrong extension:** files whose content belongs to another format (for example, a PNG saved as `.jpg`) are renamed to their real extension.
 - **Missing media:** if exactly one unclaimed file has the JSON's name with a different extension (for example, the JSON says `.HEIC` but the file is `.jpg`), that file is used.
+- **Missing media in another folder:** if exactly one unclaimed file anywhere in the selected folder has the JSON's name, that file is used.
 - **Invalid JSON values:** invalid GPS coordinates or descriptions are discarded; the date is still restored.
+- **Missing or damaged date:** when the JSON has no valid date, or is empty or damaged, the capture date is taken from the file name (`IMG_YYYYMMDD_HHMMSS`, `PXL_...`, WhatsApp, Signal, Telegram, Snapchat...) or from the file itself. A damaged JSON that is not empty is kept, since it may still contain GPS or a description.
+- **Live Photos:** when only one half has a pairing identifier, it is copied to the other half. Identifiers are never invented.
 - **Damaged metadata:** ExifTool retries while ignoring minor errors, then rebuilds the file's metadata from what can still be read, and as a last resort removes the metadata already embedded in the file (camera, lens, etc.) before writing the Google Photos data. These steps run on a temporary copy; the original is replaced only if a step succeeds. Live Photos only get the first, non-destructive retry so their pairing identifier is kept.
 
-Forced results are saved in `MatchedMedia/ForcedMatches` (and `EditedRaw/ForcedMatches` for originals of edited photos) so you can review them separately. Files that still fail stay in their original folder with their JSON, are counted as unmatched, and appear in the CSV report with a `Force match failed:` reason. MKV files, JSONs without a date, and ambiguous matches cannot be forced.
+Forced results are saved in `MatchedMedia/ForcedMatches` (and `EditedRaw/ForcedMatches` for originals of edited photos) so you can review them separately. Files that still fail stay in their original folder with their JSON, are counted as unmatched, and appear in the CSV report with a `Force match failed:` reason. MKV files, files without any usable date, and ambiguous matches cannot be forced.
 
 ### Theme and language
 
@@ -68,6 +80,10 @@ Manual choices are remembered in your user profile. Theme and language can be ch
 ---
 
 ## FAQs ❓
+
+### Windows or my antivirus says the file is unsafe
+
+GPMatcher is open source and contains no malware, but the EXE is not digitally signed yet and is packaged with PyInstaller, which bundles Python and ExifTool into one self-extracting file. New, unsigned executables like this often trigger Windows SmartScreen ("Windows protected your PC") or heuristic antivirus detections (for example names ending in `!ml`), until enough people have downloaded them. Download it only from this repository's releases, then click **More info → Run anyway**. If your antivirus quarantines it, you can report it as a false positive to the antivirus vendor, or [run it from the Python source](#option-b--run-without-building) instead.
 
 ### What happens to edited photos?
 
@@ -90,8 +106,8 @@ Often, yes. Photos taken with a camera or phone usually keep their original EXIF
 ExifTool is included in the standalone Windows build. It is still required separately when running the Python source or using an older, unbundled executable.
 
 - JPEG/JPG: restored with piexif, with ExifTool as a fallback for problematic EXIF. Apple MakerNotes use ExifTool to preserve Live Photo metadata.
-- HEIC/HEIF, PNG, WebP, TIFF/TIF: require ExifTool.
-- MP4, MOV, 3GP, M4V: require ExifTool.
+- HEIC/HEIF, PNG, WebP, TIFF/TIF, DNG, GIF, BMP, and RAW formats (CR2, NEF, ARW): require ExifTool.
+- MP4, MOV, 3GP, M4V, AVI, WMV: require ExifTool.
 - MKV: detected and reported, but not restored because ExifTool cannot write its metadata.
 
 Capture timestamps are interpreted in the computer's local timezone. EXIF timezone offsets and QuickTime UTC conversion are updated consistently; Takeout does not always provide the original capture timezone.
@@ -174,10 +190,32 @@ python -m unittest discover -s tests -v
 | `files/main.py` | Processing run: scanning, planning, restoring, Force match, CSV report |
 | `files/matching.py` | Pairing JSON sidecars with media files, real file type detection |
 | `files/metadata.py` | Writing dates, GPS and descriptions (piexif/ExifTool), Live Photo identifiers |
-| `files/exiftool_runner.py` | Locating ExifTool and running it through a persistent process |
+| `files/exiftool_runner.py` | Locating ExifTool and running it through a persistent process (one per worker in parallel mode) |
+| `files/consolidator.py` | Detecting and merging multi-part Takeout folders |
+| `files/journal.py` | Live processing journal and detection of previous runs |
+| `files/governor.py` | Hardware summary, rough time estimate, and CPU-aware pacing of parallel runs |
 | `files/preferences.py` | Theme palettes, system theme/language detection, saved preferences |
 | `files/translations.py` | Interface texts and Spanish log translations |
 | `files/build.py` | Standalone Windows build with bundled ExifTool |
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [anderbggo](https://github.com/anderbggo). Pull requests from other contributors are reviewed by the maintainer before they are merged.
+- Approvers: [anderbggo](https://github.com/anderbggo)
+
+Release executables are built from this repository by [GitHub Actions](.github/workflows/release.yml) and each signing request is approved manually. Signed releases are published once the SignPath Foundation application is approved; earlier releases are unsigned.
+
+**Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Photos and metadata are processed locally (including by the bundled ExifTool); only the About and Support buttons open web pages, and only when clicked.
+
+---
+
+## License 📄
+
+GPMatcher is released under the [MIT License](LICENSE). The bundled ExifTool and its Perl runtime keep their own licenses, included with the executable.
 
 ---
 

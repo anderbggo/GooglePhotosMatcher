@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -79,9 +80,45 @@ def download_exiftool():
     return archive_path
 
 
-def build_command(package):
+def app_version():
+    match = re.search(r'^APP_VERSION = "(\d+(?:\.\d+){0,3})"', (ROOT / "files" / "window.py").read_text(encoding="utf-8"), re.MULTILINE)
+    if not match:
+        raise RuntimeError("APP_VERSION not found in files/window.py")
+    return match.group(1)
+
+
+def write_version_file(path, version):
+    """Windows file properties (product, company, version); unsigned EXEs without them look more suspicious to antivirus heuristics."""
+    numbers = tuple((list(map(int, version.split("."))) + [0, 0, 0, 0])[:4])
+    strings = {
+        "CompanyName": "anderbggo",
+        "FileDescription": "Google Photos Matcher",
+        "FileVersion": version,
+        "InternalName": "GPMatcher",
+        "LegalCopyright": "anderbggo - open source, github.com/anderbggo/GooglePhotosMatcher",
+        "OriginalFilename": "GPMatcher.exe",
+        "ProductName": "Google Photos Matcher",
+        "ProductVersion": version,
+    }
+    entries = ",\n          ".join(f"StringStruct({key!r}, {value!r})" for key, value in strings.items())
+    path.write_text(
+        "VSVersionInfo(\n"
+        f"  ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),\n"
+        "  kids=[\n"
+        f"    StringFileInfo([StringTable('040904B0', [\n          {entries}])]),\n"
+        "    VarFileInfo([VarStruct('Translation', [1033, 1200])]),\n"
+        "  ],\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def build_command(package, version_file):
     return [
         sys.executable, "-m", "PyInstaller", "--noconsole", "--onefile", "--clean",
+        # UPX-packed executables are a common antivirus false-positive trigger.
+        "--noupx", "--version-file", str(version_file),
         "--hidden-import", "PySimpleGUI", "--icon", str(ROOT / "assets" / "photo.ico"),
         "--name", "GPMatcher", "--distpath", str(ROOT / "dist"),
         "--workpath", str(ROOT / "build"), "--specpath", str(ROOT),
@@ -108,7 +145,8 @@ def main():
         if version.stdout.strip() != EXIFTOOL_VERSION:
             raise RuntimeError("Unexpected ExifTool version")
         print(f"Building GPMatcher with verified ExifTool {EXIFTOOL_VERSION}", flush=True)
-        subprocess.run(build_command(package), check=True, cwd=ROOT)
+        version_file = write_version_file(Path(folder) / "version-info.txt", app_version())
+        subprocess.run(build_command(package, version_file), check=True, cwd=ROOT)
         report = Path(folder) / "bundle-check.json"
         process = subprocess.run([str(ROOT / "dist" / "GPMatcher.exe"), "--check-exiftool", str(report)], timeout=120)
         if not report.is_file():

@@ -94,7 +94,15 @@ def preference_path():
 def validate_preferences(values):
     if not isinstance(values, dict):
         values = {}
-    return {"theme": values.get("theme") if values.get("theme") in THEME_OPTIONS else "system", "language": values.get("language") if values.get("language") in LANGUAGE_OPTIONS else "system"}
+    result = {
+        "theme": values.get("theme") if values.get("theme") in THEME_OPTIONS else "system",
+        "language": values.get("language") if values.get("language") in LANGUAGE_OPTIONS else "system",
+    }
+    # Merging Takeout parts moves files, so it is never remembered between sessions.
+    for key in ("in_place", "parallel"):
+        if isinstance(values.get(key), bool):
+            result[key] = values[key]
+    return result
 
 
 def load_preferences(path=None):

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for GPMatcher.
+  Paste this into SignPath (Project > Artifact configurations); this copy documents what is signed.
+  The workflow uploads dist/GPMatcher.exe with actions/upload-artifact, which wraps it in a ZIP.
+  Product name and version are enforced, as required for SignPath Foundation certificates;
+  the version parameter is passed by .github/workflows/release.yml from APP_VERSION.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="GPMatcher.exe" product-name="Google Photos Matcher" product-version="${version}" original-filename="GPMatcher.exe">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

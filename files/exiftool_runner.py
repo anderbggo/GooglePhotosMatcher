@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 
@@ -58,6 +59,8 @@ class ExifToolSession:
         self.output = None
         self.readers = []
         self.command_id = 0
+        # One command at a time per process, even if a session ends up shared between threads.
+        self._lock = threading.RLock()
 
     def _start(self, executable):
         if self.process is not None:
@@ -86,6 +89,10 @@ class ExifToolSession:
             output.put((name, None))
 
     def execute(self, executable, filepath, options):
+        with self._lock:
+            return self._execute(executable, filepath, options)
+
+    def _execute(self, executable, filepath, options):
         started = time.monotonic()
         try:
             self._start(executable)
@@ -166,6 +173,27 @@ def exiftool_batch():
     finally:
         _exiftool_state.session = previous
         session.close()
+
+
+@contextmanager
+def exiftool_thread_pool(max_workers):
+    """Thread pool whose workers each keep one persistent ExifTool process for the whole run."""
+    sessions = []
+    sessions_lock = threading.Lock()
+
+    def start_worker():
+        session = ExifToolSession()
+        _exiftool_state.session = session
+        with sessions_lock:
+            sessions.append(session)
+
+    executor = ThreadPoolExecutor(max_workers=max_workers, initializer=start_worker)
+    try:
+        yield executor
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+        for session in sessions:
+            session.close()
 
 
 def run_exiftool(filepath, options, exiftool_path=None):

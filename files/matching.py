@@ -4,12 +4,17 @@ import re
 import unicodedata
 
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif", ".png", ".webp"}
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".3gp", ".m4v", ".mkv"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif", ".png", ".webp", ".dng", ".gif", ".bmp", ".raw", ".cr2", ".nef", ".arw"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".3gp", ".m4v", ".mkv", ".avi", ".wmv"}
 MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 EDITED_SUFFIXES = ("editado", "editada", "edited", "modifié", "modifiée", "bearbeitet", "bewerkt", "modificato", "modificata", "redigerad")
 HIDDEN_SUFFIXES = ("_PORTRAIT", "PORTRAIT", "_NFNR", "_MFNR")
-EQUIVALENT_EXTENSIONS = ({".jpg", ".jpeg"}, {".tif", ".tiff"}, {".heic", ".heif"}, {".mp4", ".m4v", ".mov", ".3gp"})
+EQUIVALENT_EXTENSIONS = (
+    {".jpg", ".jpeg"},
+    {".tif", ".tiff", ".dng", ".raw", ".cr2", ".nef", ".arw"},
+    {".heic", ".heif"},
+    {".mp4", ".m4v", ".mov", ".3gp", ".avi", ".wmv"},
+)
 HEIF_BRANDS = {b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1"}
 
 
@@ -31,6 +36,12 @@ def detect_media_extension(filepath):
         return ".tif"
     if header.startswith(b"\x1a\x45\xdf\xa3"):
         return ".mkv"
+    if header.startswith(b"GIF87a") or header.startswith(b"GIF89a"):
+        return ".gif"
+    if header.startswith(b"BM") and len(header) >= 14 and header[6:10] == b"\x00\x00\x00\x00":
+        return ".bmp"
+    if header[:4] == b"RIFF" and header[8:12] == b"AVI ":
+        return ".avi"
     if header[4:8] == b"ftyp":
         brands = header[8:min(len(header), max(int.from_bytes(header[:4], "big"), 12))]
         if b"avif" in brands:

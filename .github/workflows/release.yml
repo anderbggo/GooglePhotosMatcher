@@ -1,0 +1,95 @@
+name: Build and sign release
+
+# Builds GPMatcher.exe on a GitHub-hosted runner (required by SignPath Foundation),
+# signs it through SignPath once the SIGNPATH_* secret/variables exist, and creates a
+# draft release with the signed EXE and its SHA-256. Every signing request must be
+# approved manually in SignPath before the job continues.
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: "Tag for the draft release (e.g. v3.3). Leave empty to only build and sign."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the draft release
+      actions: read # SignPath reads the uploaded workflow artifact
+    env:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: python -m unittest discover -s tests
+
+      - name: Build GPMatcher.exe
+        run: python files/build.py
+
+      - name: Read app version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (python -c "import sys; sys.path.insert(0, 'files'); from build import app_version; print(app_version())").Trim()
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload unsigned EXE
+        id: upload-unsigned
+        uses: actions/upload-artifact@v7
+        with:
+          name: GPMatcher-unsigned
+          path: dist/GPMatcher.exe
+          if-no-files-found: error
+
+      - name: Sign with SignPath
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          # Leaves time to approve the request in SignPath.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.version) }}
+
+      - name: Verify signature
+        if: env.SIGNPATH_API_TOKEN != ''
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature signed/GPMatcher.exe
+          if ($signature.Status -ne 'Valid') { throw "Signature status: $($signature.Status)" }
+          "Signed by: $($signature.SignerCertificate.Subject)"
+
+      - name: Create draft release
+        if: env.SIGNPATH_API_TOKEN != '' && inputs.release-tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release-tag }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          $hash = (Get-FileHash signed/GPMatcher.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  GPMatcher.exe" | Set-Content GPMatcher.exe.sha256 -Encoding ascii
+          $notes = "SHA-256 of GPMatcher.exe: ``$hash``" + "`n`n" + "[Code signing policy](https://github.com/$env:REPOSITORY#code-signing-policy)"
+          gh release create $env:TAG signed/GPMatcher.exe GPMatcher.exe.sha256 --draft --title $env:TAG --notes $notes --target $env:COMMIT
