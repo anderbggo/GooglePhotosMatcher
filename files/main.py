@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from exiftool_runner import exiftool_batch, run_exiftool
+from exiftool_runner import exiftool_batch, run_exiftool, shared_exiftool_batch
 from journal import CrashProofReportJournal
 from matching import (
     IMAGE_EXTENSIONS,
@@ -323,15 +323,48 @@ def _force_sources(tasks, matchers, root):
         )
 
 
-def _free_names(destinations):
+def _free_names(destinations, reserved=None):
     """Add the same (n) suffix to every destination so grouped files keep matching names."""
+    reserved = reserved if reserved is not None else set()
     for number in itertools.count():
         candidates = [path if number == 0 else path.with_name(f"{path.stem}({number}){path.suffix}") for path in destinations]
-        if not any(path.exists() for path in candidates):
+        if not any(path.exists() or path in reserved for path in candidates):
             return candidates
 
 
-def _fix_extensions(task, self_heal=False):
+def _reserve_task_destinations(task, root, reserved, in_place=False, force=False):
+    """Reserve destination names for one task, under the caller held lock.
+
+    Returns a list of (source, destination) pairs. Destinations are added to
+    the reserved set, so no other worker thread can pick the same name.
+    In-place mode returns source paths as destinations and reserves nothing.
+    """
+    if in_place:
+        items = [(task["source"], task["source"])]
+        if task["companion"] is not None:
+            items.append((task["companion"], task["companion"]))
+        if task["raw"] is not None:
+            items.append((task["raw"], task["raw"]))
+        return items
+    subfolder = (FORCED_FOLDER,) if force else ()
+    output = root.joinpath(task.get("output_folder", "MatchedMedia"), *subfolder)
+    destinations = [output / task["source"].name]
+    if task["companion"] is not None:
+        destinations.append(output / task["companion"].name)
+    if task["raw"] is not None:
+        destinations.append(root.joinpath("EditedRaw", *subfolder, task["raw"].name))
+    sources = [task["source"]]
+    if task["companion"] is not None:
+        sources.append(task["companion"])
+    if task["raw"] is not None:
+        sources.append(task["raw"])
+    free = _free_names(destinations, reserved=reserved)
+    for destination in free:
+        reserved.add(destination)
+    return list(zip(sources, free))
+
+
+def _fix_extensions(task, self_heal=False, reserved=None):
     """Rename media whose content belongs to another format; returns the renames for rollback."""
     renamed = []
     try:
@@ -342,8 +375,10 @@ def _fix_extensions(task, self_heal=False):
             actual = detect_media_extension(path)
             if not actual or same_media_type(actual, path.suffix):
                 continue
-            target = _free_names([path.with_suffix(actual)])[0]
+            target = _free_names([path.with_suffix(actual)], reserved=reserved)[0]
             _move_no_replace(path, target)
+            if reserved is not None:
+                reserved.add(target)
             renamed.append((key, target, path))
             task[key] = target
             prefix = "Self-healed" if self_heal else "Force match"
@@ -507,8 +542,13 @@ def _write_metadata_once(path, metadata, exiftool_path, preserve_identifier=Fals
     return setWindowsTime(str(path), metadata["timestamp"])
 
 
-def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=False):
-    if in_place:
+def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=False, reserved_destinations=None):
+    if reserved_destinations is not None:
+        items = list(reserved_destinations)
+        for source, _ in items:
+            if not source.is_file() or source.is_symlink():
+                raise FileNotFoundError(f"Original media is missing or unsafe: {source.name}")
+    elif in_place:
         items = [(task["source"], task["source"])]
         if task["companion"] is not None:
             items.append((task["companion"], task["companion"]))
@@ -532,6 +572,13 @@ def _restore(task, root, exiftool_path, force=False, in_place=False, self_heal=F
                 raise FileExistsError(f"Output already exists; nothing overwritten: {destination.relative_to(root)}")
             if not source.is_file() or source.is_symlink():
                 raise FileNotFoundError(f"Original media is missing or unsafe: {source.name}")
+            if source.stat().st_dev != destination.parent.stat().st_dev:
+                raise OSError("Output folders must be on the same filesystem; media will not be copied")
+    if reserved_destinations is not None and not in_place:
+        for source, destination in items:
+            _safe_parent(destination, root)
+            if destination.exists():
+                raise FileExistsError(f"Output already exists; nothing overwritten: {destination.relative_to(root)}")
             if source.stat().st_dev != destination.parent.stat().st_dev:
                 raise OSError("Output folders must be on the same filesystem; media will not be copied")
     sidecars = [(path, path.read_bytes(), path.stat()) for path in task.get("json_paths", [task["json_path"]])]
@@ -597,7 +644,7 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
         root = Path(browserPath).expanduser().resolve(strict=True)
         if not root.is_dir() or root.name in {"MatchedMedia", "EditedRaw"}:
             raise ValueError("Select the original Takeout folder, not an output folder")
-        if merge_takeouts:
+        if merge_takeouts and not dry_run:
             from consolidator import consolidate_takeout_partitions
             dest_name = custom_consolidated_name or getattr(window, "gpm_custom_consolidated_name", "Takeout_Consolidated") if window else "Takeout_Consolidated"
             root = consolidate_takeout_partitions(root, window, cancel_event, dest_folder_name=dest_name)
@@ -619,15 +666,46 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
         counts["unmatched"] = sum(folder / name not in covered for folder, matcher in matchers.items() for name in matcher.names)
         window.write_event_value("-UPDATE_COUNTS-", dict(counts))
 
-        # Determine worker concurrency from user preferences / slot
+        if dry_run:
+            # Preview is read only. No consolidation above, no journal, no
+            # report, no folder creation, no ExifTool companion check, and
+            # no metadata writing. Mark the plan and return early.
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            for task in tasks:
+                if task["status"] == "pending":
+                    if cancelled:
+                        task.update(status="cancelled", details="Cancelled before writing")
+                    else:
+                        task["status"] = "preview"
+            records = list(tasks)
+            for folder, matcher in matchers.items():
+                for name in sorted(matcher.names):
+                    if folder / name not in covered:
+                        records.append({"json": "", "media": str((folder / name).relative_to(root)), "status": "unmatched", "rule": "", "details": "No confirmed metadata match; original left untouched"})
+            preview_counts = dict(Counter(record["status"] for record in records))
+            preview_counts["unmatched"] = sum(1 for record in records if record["status"] == "unmatched")
+            summary = dict(Counter(record["status"] for record in records))
+            summary.update(report=None, journal=None, dry_run=True, cancelled=cancelled)
+            log(window, f"Preview: {summary.get('preview', 0)} files would be restored, {summary.get('error', 0)} errors, {summary.get('unmatched', 0)} unmatched. No files were changed.")
+            window.write_event_value("-UPDATE_COUNTS-", preview_counts)
+            window.write_event_value("-UPDATE_PROGRESS-", (100, "Preview complete"))
+            window.write_event_value("-UPDATE_SUMMARY-", summary)
+            window.write_event_value("-UPDATE_DONE-", (summary.get("preview", 0), summary.get("error", 0)))
+            return summary
+
+        # Determine worker concurrency from user preferences / slot.
+        # Default is 1 worker. Auto multithread is opt-in only, and it is
+        # treated as 1 here until the shared session fix is proven.
         if concurrency is None or concurrency == 1 or concurrency == "1":
             max_workers = 1
         elif isinstance(concurrency, str):
             if concurrency.lower().startswith("auto"):
-                max_workers = os.cpu_count() or 4
+                max_workers = 1
             else:
                 match = re.search(r"\d+", concurrency)
-                max_workers = int(match.group(0)) if match else (os.cpu_count() or 4)
+                max_workers = int(match.group(0)) if match else 1
+                if max_workers < 1:
+                    max_workers = 1
         else:
             max_workers = max(1, int(concurrency))
 
@@ -643,6 +721,8 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
         count_lock = threading.Lock()
         companion_lock = threading.Lock()
         progress_lock = threading.Lock()
+        destination_lock = threading.Lock()
+        reserved_destinations = set()
         completed_count = 0
         last_progress_update = 0.0
 
@@ -657,19 +737,23 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
                 renamed = []
                 try:
                     if (force or self_heal) and not dry_run:
-                        renamed = _fix_extensions(task, self_heal=self_heal and not force)
-                    with companion_lock:
-                        task["companion"] = _confirmed_companion(task, matchers[task["source"].parent], claimed_sources, exiftoolPath, self_heal)
-                        if task["companion"] is not None:
-                            claimed_sources.add(task["companion"])
-                            if task["companion"] not in covered:
-                                covered.add(task["companion"])
-                                with count_lock:
-                                    counts["unmatched"] -= 1
+                        with destination_lock:
+                            renamed = _fix_extensions(task, self_heal=self_heal and not force, reserved=reserved_destinations)
+                    if not dry_run:
+                        with companion_lock:
+                            task["companion"] = _confirmed_companion(task, matchers[task["source"].parent], claimed_sources, exiftoolPath, self_heal)
+                            if task["companion"] is not None:
+                                claimed_sources.add(task["companion"])
+                                if task["companion"] not in covered:
+                                    covered.add(task["companion"])
+                                    with count_lock:
+                                        counts["unmatched"] -= 1
                     if dry_run:
                         task["status"] = "preview"
                     else:
-                        created, warnings = _restore(task, root, exiftoolPath, force, in_place, self_heal)
+                        with destination_lock:
+                            reserved = _reserve_task_destinations(task, root, reserved_destinations, in_place=in_place, force=force)
+                        created, warnings = _restore(task, root, exiftoolPath, force, in_place, self_heal, reserved_destinations=reserved)
                         task["status"] = "restored" if created else "already_restored"
                         task["details"] = "; ".join(filter(None, (task["details"], *warnings)))
                 except Exception as error:
@@ -697,18 +781,20 @@ def mainProcess(browserPath, window, editedW, exiftoolPath=None, dry_run=False, 
                 now = time.monotonic()
                 if max_workers == 1 or (now - last_progress_update) >= 0.05 or completed_count == total:
                     last_progress_update = now
-                    window.write_event_value("-UPDATE_COUNTS-", dict(counts))
+                    with count_lock:
+                        counts_snapshot = dict(counts)
+                    window.write_event_value("-UPDATE_COUNTS-", counts_snapshot)
                     window.write_event_value("-UPDATE_PROGRESS-", (round(completed_count * 100 / total, 1), task["media"] or task["json"]))
             log(window, f"{task['status'].upper()}: {task['media'] or task['json']}" + (f" | {task['details']}" if task["details"] else ""))
             return task
 
         if max_workers > 1:
-            def _thread_worker(t):
-                with exiftool_batch():
-                    return _process_single_task(t)
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                list(executor.map(_thread_worker, tasks))
+            # One shared ExifTool session for the whole pool, guarded by a
+            # lock inside ExifToolSession.execute. Do not open a batch per
+            # task, that starts and closes a process for every file.
+            with shared_exiftool_batch():
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    list(executor.map(_process_single_task, tasks))
         else:
             with exiftool_batch():
                 for index, task in enumerate(tasks):

@@ -369,7 +369,10 @@ def _set_status(window, key=None, message=None, color="muted", progress=None, fi
 
 def _update_counters(window, summary):
     language = _window_language(window)
-    for key, value in (("-MATCHED-", summary.get("restored", 0) + summary.get("already_restored", 0) + summary.get("preview", 0)), ("-ERRORS-", summary.get("error", 0)), ("-UNMATCHED-", summary.get("unmatched", 0))):
+    # Preview is not a restore, so preview counts are kept separate and
+    # are never added to the matched counter.
+    matched = summary.get("restored", 0) + summary.get("already_restored", 0)
+    for key, value in (("-MATCHED-", matched), ("-ERRORS-", summary.get("error", 0)), ("-UNMATCHED-", summary.get("unmatched", 0))):
         window[key].update(format_number(value, language))
 
 
@@ -608,7 +611,7 @@ def _build_multipart_dialog(window, root_parent: Path, partitions: list[Path]):
         [sg.Text(text(language, "multipart_folder_name_label"), font=(FONT, 10, "bold"), text_color=palette["text"], background_color=palette["panel"], pad=((0, 0), (0, 4)))],
         [sg.Input(default_name, key="-DEST_NAME-", size=(46, 1), font=(FONT, 10), text_color=palette["text"], background_color=palette["input_bg"], border_width=0, pad=((0, 0), (0, 4)))],
         [sg.Text(text(language, "multipart_parent_hint", parent=str(root_parent)), font=(FONT, 8), text_color=palette["muted"], background_color=palette["panel"], pad=((0, 0), (0, 12)))],
-        [sg.Checkbox(text(language, "multipart_consolidate_now"), default=True, key="-NOW-", font=(FONT, 9), text_color=palette["text"], background_color=palette["panel"], pad=((0, 0), (0, 14)))],
+        [sg.Checkbox(text(language, "multipart_consolidate_now"), default=False, key="-NOW-", font=(FONT, 9), text_color=palette["text"], background_color=palette["panel"], pad=((0, 0), (0, 14)))],
         [sg.Push(background_color=palette["panel"]),
          sg.Button(text(language, "multipart_skip"), key="Skip", size=(14, 1), button_color=(palette["text"], palette["panel_alt"]), pad=((0, 12), (0, 0))),
          sg.Button(text(language, "multipart_confirm"), key="Confirm", size=(22, 1), bind_return_key=True, button_color=(palette["on_accent"], palette["accent"]))],
@@ -635,7 +638,7 @@ def _prompt_multipart_dialog(window, root_parent: Path, partitions: list[Path]):
             dest_name = re.sub(r'[<>:"/\\|?*]', '_', dest_name)
             if not dest_name:
                 dest_name = "Takeout_Consolidated"
-            consolidate_now = bool(values.get("-NOW-", True))
+            consolidate_now = bool(values.get("-NOW-", False))
             return True, dest_name, consolidate_now
         return False, "", False
     finally:
@@ -680,7 +683,9 @@ def run_app():
             window.gpm_summary = summary
             in_place = bool(values.get("-IN_PLACE-", False))
             self_heal = bool(values.get("-SELF_HEAL-", True))
-            merge_takeouts = bool(values.get("-MERGE_TAKEOUTS-", False))
+            # Preview is read only, so it never consolidates Takeout parts.
+            is_preview = event == "Preview"
+            merge_takeouts = bool(values.get("-MERGE_TAKEOUTS-", False)) and not is_preview
             results_folder = str(folder.resolve()) if in_place else str(folder.resolve() / "MatchedMedia")
             _set_busy(window, True)
             window["Report"].update(disabled=True)
@@ -694,7 +699,9 @@ def run_app():
                 window[key].update("0")
             _set_status(window, key="scanning", color="text")
             window["-PROGRESS_BAR-"].update(0)
-            worker = threading.Thread(target=mainProcess, args=(str(folder), window, ""), kwargs={"dry_run": event == "Preview", "cancel_event": cancel_event, "in_place": in_place, "self_heal": self_heal, "merge_takeouts": merge_takeouts, "concurrency": "Auto", "custom_consolidated_name": getattr(window, "gpm_custom_consolidated_name", None), **({"force": True} if event == "Force" else {})}, daemon=True)
+            # Default is 1 worker. Auto multithread is opt-in only after
+            # the shared session fix is proven, so do not pass Auto here.
+            worker = threading.Thread(target=mainProcess, args=(str(folder), window, ""), kwargs={"dry_run": is_preview, "cancel_event": cancel_event, "in_place": in_place, "self_heal": self_heal, "merge_takeouts": merge_takeouts, "concurrency": "1", "custom_consolidated_name": getattr(window, "gpm_custom_consolidated_name", None), **({"force": True} if event == "Force" else {})}, daemon=True)
             worker.start()
         elif event == "-IN2-":
             folder_str = values.get("-IN2-", "").strip()
@@ -866,8 +873,11 @@ def run_app():
             summary = values[event]
             window.gpm_summary = summary
             _update_counters(window, summary)
-            window["Report"].update(disabled=False)
-            window["Results"].update(disabled=False)
+            # Preview has no report and no restored files, so keep the
+            # Report and Results buttons disabled after a preview.
+            is_preview_summary = bool(summary.get("dry_run"))
+            window["Report"].update(disabled=is_preview_summary or not summary.get("report"))
+            window["Results"].update(disabled=is_preview_summary)
             _refresh_button_feedback(window)
         elif event == "-UPDATE_DONE-":
             label = "cancelled" if summary.get("cancelled") else "preview_done" if summary.get("dry_run") else "done"

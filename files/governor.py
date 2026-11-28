@@ -3,6 +3,7 @@
 import gc
 import os
 import platform
+import threading
 import time
 from translations import text
 
@@ -160,6 +161,7 @@ class AdaptiveGovernor:
         self.sleep_seconds = 0.0
         self.mode = "burst"
         self._last_check = 0.0
+        self._lock = threading.Lock()
 
         if psutil is not None:
             try:
@@ -169,32 +171,33 @@ class AdaptiveGovernor:
 
     def govern(self):
         """Invoke before/after batch file operations to maintain host responsiveness."""
-        self.op_count += 1
-
-        # Memory governance: periodic collection prevents RAM ballooning on 100k+ file scans
-        if self.op_count % self.gc_every == 0:
-            gc.collect()
-
-        now = time.monotonic()
-        if self.op_count % self.check_every == 0 or (now - self._last_check) > 2.0:
-            self._last_check = now
-            if psutil is not None:
-                try:
-                    cpu = psutil.cpu_percent(interval=None)
-                    if cpu > 70.0:
-                        # High user activity: enter gentle mode with micro-yield
-                        self.mode = "gentle"
-                        self.sleep_seconds = 0.012
-                    elif cpu < 40.0:
-                        # Idle machine: burst mode (full speed)
-                        self.mode = "burst"
+        do_gc = False
+        with self._lock:
+            self.op_count += 1
+            count = self.op_count
+            do_gc = count % self.gc_every == 0
+            now = time.monotonic()
+            if count % self.check_every == 0 or (now - self._last_check) > 2.0:
+                self._last_check = now
+                if psutil is not None:
+                    try:
+                        cpu = psutil.cpu_percent(interval=None)
+                        if cpu > 70.0:
+                            # High user activity: enter gentle mode with micro-yield
+                            self.mode = "gentle"
+                            self.sleep_seconds = 0.012
+                        elif cpu < 40.0:
+                            # Idle machine: burst mode (full speed)
+                            self.mode = "burst"
+                            self.sleep_seconds = 0.0
+                        else:
+                            self.mode = "normal"
+                            self.sleep_seconds = 0.002
+                    except Exception:
                         self.sleep_seconds = 0.0
-                    else:
-                        self.mode = "normal"
-                        self.sleep_seconds = 0.002
-                except Exception:
-                    self.sleep_seconds = 0.0
-
-        if self.sleep_seconds > 0.0:
-            time.sleep(self.sleep_seconds)
+            sleep_seconds = self.sleep_seconds
+        if do_gc:
+            gc.collect()
+        if sleep_seconds > 0.0:
+            time.sleep(sleep_seconds)
 

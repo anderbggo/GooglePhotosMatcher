@@ -48,6 +48,8 @@ def get_exiftool_path(exiftool_path=None) -> str | None:
 
 
 _exiftool_state = threading.local()
+_shared_session = None
+_shared_lock = threading.RLock()
 
 
 class ExifToolSession:
@@ -58,6 +60,7 @@ class ExifToolSession:
         self.output = None
         self.readers = []
         self.command_id = 0
+        self._lock = threading.RLock()
 
     def _start(self, executable):
         if self.process is not None:
@@ -86,6 +89,10 @@ class ExifToolSession:
             output.put((name, None))
 
     def execute(self, executable, filepath, options):
+        with self._lock:
+            return self._execute(executable, filepath, options)
+
+    def _execute(self, executable, filepath, options):
         started = time.monotonic()
         try:
             self._start(executable)
@@ -168,13 +175,29 @@ def exiftool_batch():
         session.close()
 
 
+@contextmanager
+def shared_exiftool_batch():
+    global _shared_session
+    with _shared_lock:
+        if _shared_session is None:
+            _shared_session = ExifToolSession()
+        session = _shared_session
+    try:
+        yield session
+    finally:
+        with _shared_lock:
+            if _shared_session is session:
+                session.close()
+                _shared_session = None
+
+
 def run_exiftool(filepath, options, exiftool_path=None):
     executable = get_exiftool_path(exiftool_path)
     if not executable:
         raise FileNotFoundError("ExifTool is required for this file. Use the standalone build, or install ExifTool on PATH when running the Python source.")
     args = [executable, "-config", "", "-charset", "filename=UTF8", *options, "--", os.path.abspath(filepath)]
     try:
-        session = getattr(_exiftool_state, "session", None)
+        session = _shared_session if _shared_session is not None else getattr(_exiftool_state, "session", None)
         if session is not None and not any(character in argument for argument in [*options, os.path.abspath(filepath)] for character in "\r\n\0"):
             result = session.execute(executable, filepath, options)
         else:
