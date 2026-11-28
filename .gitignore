@@ -20,3 +20,4 @@ files/README.txt
 # Editor & IDE files
 .vscode/
 *.xml
+!.signpath/artifact-configuration.xml

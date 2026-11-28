@@ -81,6 +81,10 @@ Manual choices are remembered in your user profile. Theme and language can be ch
 
 ## FAQs ❓
 
+### Windows or my antivirus says the file is unsafe
+
+GPMatcher is open source and contains no malware, but the EXE is not digitally signed yet and is packaged with PyInstaller, which bundles Python and ExifTool into one self-extracting file. New, unsigned executables like this often trigger Windows SmartScreen ("Windows protected your PC") or heuristic antivirus detections (for example names ending in `!ml`), until enough people have downloaded them. Download it only from this repository's releases, then click **More info → Run anyway**. If your antivirus quarantines it, you can report it as a false positive to the antivirus vendor, or [run it from the Python source](#option-b--run-without-building) instead.
+
 ### What happens to edited photos?
 
 If an edited image shares its JSON with the original, both versions receive the JSON's metadata: the edited version moves into `MatchedMedia` and the original moves into `EditedRaw`. For example, `example-edited.png` goes into `MatchedMedia`, while `example.png` goes into `EditedRaw` after both have been restored from the same JSON.
@@ -193,6 +197,25 @@ python -m unittest discover -s tests -v
 | `files/preferences.py` | Theme palettes, system theme/language detection, saved preferences |
 | `files/translations.py` | Interface texts and Spanish log translations |
 | `files/build.py` | Standalone Windows build with bundled ExifTool |
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [anderbggo](https://github.com/anderbggo). Pull requests from other contributors are reviewed by the maintainer before they are merged.
+- Approvers: [anderbggo](https://github.com/anderbggo)
+
+Release executables are built from this repository by [GitHub Actions](.github/workflows/release.yml) and each signing request is approved manually. Signed releases are published once the SignPath Foundation application is approved; earlier releases are unsigned.
+
+**Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Photos and metadata are processed locally (including by the bundled ExifTool); only the About and Support buttons open web pages, and only when clicked.
+
+---
+
+## License 📄
+
+GPMatcher is released under the [MIT License](LICENSE). The bundled ExifTool and its Perl runtime keep their own licenses, included with the executable.
 
 ---
 

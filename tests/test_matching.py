@@ -206,9 +206,22 @@ class BuildTests(unittest.TestCase):
 
     def test_build_includes_entire_distribution_without_replacing_root_exe(self):
         package = Path("verified-exiftool")
-        command = build_command(package)
+        command = build_command(package, Path("version-info.txt"))
         self.assertIn(f"{package};vendor/exiftool", command)
         self.assertEqual(command[command.index("--distpath") + 1], str(ROOT / "dist"))
+        self.assertIn("--noupx", command)
+        self.assertEqual(command[command.index("--version-file") + 1], "version-info.txt")
+
+    def test_version_file_uses_the_app_version(self):
+        from build import app_version, write_version_file
+        from window import APP_VERSION
+
+        self.assertEqual(app_version(), APP_VERSION)
+        with tempfile.TemporaryDirectory() as folder:
+            content = write_version_file(Path(folder) / "version.txt", "3.3").read_text(encoding="utf-8")
+        self.assertIn("filevers=(3, 3, 0, 0)", content)
+        self.assertIn("StringStruct('ProductName', 'Google Photos Matcher')", content)
+        self.assertIn("StringStruct('FileVersion', '3.3')", content)
 
     def test_bundle_check_does_not_accept_missing_internal_component(self):
         from window import _check_bundled_exiftool
