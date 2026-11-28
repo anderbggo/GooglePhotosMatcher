@@ -665,7 +665,11 @@ def _show_folder_summary(window):
             window["-FOLDER_NOTE-"].update(visible=False)
             return
         language = _window_language(window)
-        note = text(language, "folder_dynamic_note", total_files=format_number(values["total_files"], language), size_str=values["size_str"], eta=values["eta"])
+        eta, size = values["eta"], values["size_str"]
+        if language == "es":
+            eta = eta.replace("mins", "min").replace("hrs", "h").replace(".", ",")
+            size = size.replace(".", ",")
+        note = text(language, "folder_dynamic_note", total_files=format_number(values["total_files"], language), size_str=size, eta=eta)
         window["-FOLDER_NOTE-"].update(note, visible=True)
     except (KeyError, TypeError, AttributeError):
         pass
