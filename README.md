@@ -222,7 +222,7 @@ GPMatcher is released under the [MIT License](LICENSE). The bundled ExifTool and
 ## Contributors ✒️
 
 - **[anderbggo](https://github.com/anderbggo)** — Author
-- **[Ahsan Ali (user-ahsan)](https://github.com/user-ahsan)** — v3.3: in-place restoration, multi-part Takeout matching and merging, parallel processing, wider format support and extra recoveries
+- **[Ahsan Ali (user-ahsan)](https://github.com/user-ahsan)** — Contributor
 - **[Kadawatcha](https://github.com/Kadawatcha)** — Contributor
 - **[Golde2341](https://github.com/Golde2341)** — Contributor
 - **[MoonjunGong](https://github.com/MoonjunGong)** — Contributor
